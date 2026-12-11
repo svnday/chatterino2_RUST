@@ -1,0 +1,14 @@
+[package]
+name = "chatterino-irc"
+description = "IRCv3 message parsing and serialization for Chatterino"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+[lints]
+workspace = true
