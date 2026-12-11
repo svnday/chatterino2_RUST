@@ -728,6 +728,8 @@ dependencies = [
  "chatterino-providers",
  "chatterino-twitch",
  "chrono",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

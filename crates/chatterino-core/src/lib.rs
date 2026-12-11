@@ -6,6 +6,7 @@
 pub mod color;
 pub mod live;
 mod message;
+pub mod recent_messages;
 pub mod send;
 pub mod split_header;
 pub mod words;
@@ -16,6 +17,9 @@ use chatterino_twitch::{ClientEvent, RoomState, TwitchEvent};
 
 pub use message::{Message, MessageKind, Rgb};
 pub use words::{EmoteSets, Word};
+
+/// The sequence number of a channel's first live message.
+const FIRST_SEQ: u64 = 1 << 40;
 
 /// How many messages a channel keeps. Chatterino's default.
 pub const DEFAULT_MESSAGE_LIMIT: usize = 1000;
@@ -39,8 +43,13 @@ pub struct Channel {
     pub global_emotes: EmoteSets,
     /// Live status and display name, from Helix.
     pub live: live::LiveState,
-    /// Numbers messages so views can cache their layout.
+    /// Recent-messages history bookkeeping.
+    pub history: recent_messages::HistoryState,
+    /// Numbers messages so views can cache their layout. Appended
+    /// messages count up from `FIRST_SEQ`; history added at the start
+    /// counts down from it, so the front always has the lowest number.
     next_seq: u64,
+    prev_seq: u64,
     limit: usize,
 }
 
@@ -65,7 +74,9 @@ impl Channel {
             emotes: EmoteSets::default(),
             global_emotes: EmoteSets::default(),
             live: live::LiveState::default(),
-            next_seq: 0,
+            history: recent_messages::HistoryState::default(),
+            next_seq: FIRST_SEQ,
+            prev_seq: FIRST_SEQ,
             limit: limit.max(1),
         }
     }

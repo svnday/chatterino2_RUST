@@ -349,7 +349,7 @@ impl LayoutCtx<'_> {
             line: Vec::new(),
             items: Vec::new(),
         };
-        let dim = msg.disabled;
+        let dim = msg.disabled || msg.history;
         let text_color = if dim { DISABLED_COLOR } else { TEXT_COLOR };
 
         let time = msg.time.format(TIMESTAMP_FORMAT).to_string();
