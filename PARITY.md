@@ -10,6 +10,27 @@ list them under "Ported from".
 Status: ✅ done · 🟡 partial · ⚠️ built but deviates from C++ (must fix) ·
 ⬜ not started. Phase numbers refer to `RUST_ROADMAP.md`.
 
+## Visual reference
+
+![Chatterino 2.5.6 with several channels](docs/rust-port/chatterino-2.5.6-reference.png)
+
+Chatterino 2.5.6 (from Julian), the look the Rust app has to match. Top to
+bottom:
+
+- **Custom title bar**: "Chatterino 2.5.6", the account switcher (current
+  login), the settings gear, and the window buttons.
+- **Notebook tabs wrapping onto several lines** (one notebook, not two):
+  regular channels, `/mentions`, `/whispers`; a red dot on live channels
+  (`showTabLive`); the selected tab has a close ✕, and `+` adds a tab.
+- **Split header**: the channel name centered, room modes on the right
+  (`follow(10m)`), and buttons at the edges for the split menu and adding a split.
+- **Messages**: timestamp (`h:mm`), badge images (Twitch, FFZ, BTTV, 7TV,
+  Chatterino), colored bold names, emote images (taller lines for big
+  emotes), clickable links, and system lines such as "connected" and
+  "joined channel".
+- **Input**: "Send message as `<login>`..." placeholder, emote picker
+  button on the right.
+
 ## Deviations in what's already built
 
 These were built before this inventory and don't match the C++ app yet.
@@ -19,7 +40,7 @@ These were built before this inventory and don't match the C++ app yet.
 | One tab per channel                           | Tabs (notebook) each hold a **split container**: several channels side by side / stacked, drag-and-drop, layout saved in `window-layout.json` (`splits2` tree of horizontal/vertical nodes)                                           | `widgets/Notebook.cpp`, `widgets/splits/SplitContainer.cpp`, `common/WindowDescriptors.cpp`, `singletons/WindowManager.cpp` | 2      |
 | Name colors lightened with a custom HSL rule  | `Theme::normalizeColor`: dark theme raises lightness to 0.5, then boosts blue/purple hues (0.544–0.833) by `sin(...) * saturation * 0.4`; light theme mirrors it                                                                      | `singletons/Theme.cpp`                                                                                                      | 2      |
 | Default name color hashed from login          | `getRandomColor(userId)`: numeric user ID modulo Twitch's username color list                                                                                                                                                         | `util/Helpers.cpp`                                                                                                          | 2      |
-| Timestamps `HH:MM` (24h)                      | Setting `timestampFormat`, default `h:mm`                                                                                                                                                                                             | `singletons/Settings.hpp`                                                                                                   | 2      |
+| Timestamps `%H:%M` (leading zero)             | Setting `timestampFormat`, default Qt `h:mm`: 24-hour, no leading zero on the hour (`9:05`, `20:18`)                                                                                                                                  | `singletons/Settings.hpp`                                                                                                   | 2      |
 | Text badges (B/M/V/S)                         | Badge images from Twitch (global + channel sets), FFZ, BTTV, 7TV, Chatterino badges, with tooltips and per-category visibility settings                                                                                               | `providers/twitch/TwitchBadges.cpp`, `providers/*/…Badges.cpp`                                                              | 3      |
 | Status line at the bottom                     | No status bar; connection state is shown as system messages in each channel; room modes are shown in the split header                                                                                                                 | `widgets/splits/SplitHeader.cpp`                                                                                            | 2      |
 | Single connection; own messages faked locally | Separate **read** and **write** IRC connections, so your own messages arrive on the read connection like anyone else's (real badges, color, emotes); USERSTATE on the write connection; optional Helix sending via `chatSendProtocol` | `providers/twitch/TwitchIrcServer.cpp` (`readConnectionMessageReceived`, `writeConnectionMessageReceived`, `sendMessage`)   | 2      |
