@@ -48,6 +48,8 @@ pub enum Action {
     ResetCachePath,
     ClearCache,
     OpenFontDialog,
+    ImportImageUploader,
+    ExportImageUploader,
 }
 
 pub enum Kind {
@@ -893,6 +895,10 @@ pub fn rich_label(ui: &mut egui::Ui, rich: &str, color: egui::Color32) {
             match link {
                 Some(url) => {
                     ui.hyperlink_to(text, url);
+                }
+                // A lone space between links would be trimmed away.
+                None if text.trim().is_empty() => {
+                    ui.add_space(4.0 * text.chars().count() as f32);
                 }
                 None => {
                     ui.label(egui::RichText::new(text).color(color));

@@ -7,6 +7,7 @@
 //! setting; Cancel restores the snapshot, Ok saves `settings.json`. Closing
 //! the window keeps the changes without saving, like the C++ dialog.
 
+pub mod external_tools;
 pub mod general;
 pub mod nicknames;
 pub mod table;
@@ -14,7 +15,7 @@ pub mod view;
 
 use std::path::Path;
 
-use chatterino_settings::{Settings, keys};
+use chatterino_settings::{Settings, image_uploader, keys};
 use eframe::egui;
 
 use view::{Action, Item, PageContext, PageView};
@@ -165,7 +166,12 @@ pub struct SettingsDialog {
     nicknames_table: table::EditableTable,
     confirm_clear_cache: bool,
     font: FontDialog,
-    error: Option<String>,
+    /// A message box: title and text (`QMessageBox::information/warning`).
+    message: Option<(String, String)>,
+    /// Image uploader settings waiting for "Continue?" before import.
+    confirm_import: Option<serde_json::Map<String, serde_json::Value>>,
+    external: Vec<view::Item>,
+    external_view: PageView,
 }
 
 impl Default for SettingsDialog {
@@ -182,7 +188,10 @@ impl Default for SettingsDialog {
             nicknames_table: table::EditableTable::default(),
             confirm_clear_cache: false,
             font: FontDialog::default(),
-            error: None,
+            message: None,
+            confirm_import: None,
+            external: external_tools::layout(),
+            external_view: PageView::default(),
         }
     }
 }
@@ -304,6 +313,9 @@ impl SettingsDialog {
             .map(|t| {
                 let page_matches = match t.tab {
                     Tab::General => view::filter(&general, &query).any || query.is_empty(),
+                    Tab::ExternalTools => {
+                        view::filter(&self.external, &query).any || query.is_empty()
+                    }
                     Tab::Nicknames => nicknames::filter(settings, &query),
                     _ => false,
                 };
@@ -372,6 +384,7 @@ impl SettingsDialog {
             });
 
         // RIGHT: the page.
+        let mut pending = Vec::new();
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::NONE
@@ -383,9 +396,18 @@ impl SettingsDialog {
                     let actions = self
                         .general_view
                         .show(ui, &general, &query, settings, page_ctx, true);
-                    for action in actions {
-                        self.run(action, settings, page_ctx);
-                    }
+                    pending.extend(actions);
+                }
+                Tab::ExternalTools => {
+                    let actions = self.external_view.show(
+                        ui,
+                        &self.external,
+                        &query,
+                        settings,
+                        page_ctx,
+                        false,
+                    );
+                    pending.extend(actions);
                 }
                 Tab::Nicknames => {
                     nicknames::show(ui, &mut self.nicknames_table, settings, &query);
@@ -405,6 +427,9 @@ impl SettingsDialog {
                 }
             });
 
+        for action in pending {
+            self.run(action, settings, page_ctx);
+        }
         self.general = Some(general);
         self.modals(ui.ctx(), settings, page_ctx);
         closed
@@ -412,7 +437,7 @@ impl SettingsDialog {
 
     /// Runs a page button's action.
     fn run(&mut self, action: Action, settings: &mut Settings, page_ctx: &PageContext) {
-        self.error = None;
+        self.message = None;
         match action {
             Action::OpenAppDataDirectory => {
                 if let Some(dir) = &page_ctx.app_data_dir {
@@ -426,6 +451,32 @@ impl SettingsDialog {
             }
             Action::ResetCachePath => settings.set(&keys::CACHE_PATH, String::new()),
             Action::ClearCache => self.confirm_clear_cache = true,
+            Action::ImportImageUploader => {
+                // `importImageUploaderSettings`
+                let text = arboard::Clipboard::new()
+                    .and_then(|mut c| c.get_text())
+                    .unwrap_or_default();
+                match image_uploader::validate_import_json(text.trim()) {
+                    Ok(obj) => self.confirm_import = Some(obj),
+                    Err(err) => {
+                        self.message = Some((
+                            "Import Failed".to_owned(),
+                            format!("Error validating image uploader import: {err}."),
+                        ));
+                    }
+                }
+            }
+            Action::ExportImageUploader => {
+                // `exportImageUploaderSettings`
+                let json = image_uploader::export_json(settings);
+                if let Ok(mut clipboard) = arboard::Clipboard::new() {
+                    let _ = clipboard.set_text(json);
+                }
+                self.message = Some((
+                    "Settings Exported".to_owned(),
+                    "Image uploader settings have been copied to clipboard as JSON.".to_owned(),
+                ));
+            }
             Action::OpenFontDialog => {
                 self.font = FontDialog {
                     open: true,
@@ -453,7 +504,7 @@ impl SettingsDialog {
                         if let Some(dir) = dir {
                             let _ = std::fs::remove_dir_all(&dir);
                             if let Err(err) = std::fs::create_dir_all(&dir) {
-                                self.error = Some(format!("Could not recreate the cache folder: {err}"));
+                                self.message = Some(("Error".to_owned(), format!("Could not recreate the cache folder: {err}")));
                             }
                         }
                         self.confirm_clear_cache = false;
@@ -525,15 +576,52 @@ impl SettingsDialog {
             }
         }
 
-        if let Some(err) = self.error.clone() {
-            egui::Window::new("Error")
-                .collapsible(false)
-                .show(ctx, |ui| {
-                    ui.label(&err);
-                    if ui.button("Ok").clicked() {
-                        self.error = None;
+        if self.confirm_import.is_some() {
+            let mut answer = None;
+            let modal = egui::Modal::new(egui::Id::unique("import-uploader")).show(ctx, |ui| {
+                ui.heading("Import Settings");
+                ui.label("This will overwrite your current image uploader settings. Continue?");
+                ui.horizontal(|ui| {
+                    if ui.button("Yes").clicked() {
+                        answer = Some(true);
+                    }
+                    if ui.button("No").clicked() {
+                        answer = Some(false);
                     }
                 });
+            });
+            if modal.should_close() {
+                answer = answer.or(Some(false));
+            }
+            if let Some(yes) = answer
+                && let Some(obj) = self.confirm_import.take()
+                && yes
+            {
+                self.message = Some(if image_uploader::import_settings(&obj, settings) {
+                    (
+                        "Import Successful".to_owned(),
+                        "Image uploader settings have been imported successfully!".to_owned(),
+                    )
+                } else {
+                    (
+                        "Import Failed".to_owned(),
+                        "No valid image uploader settings found in the JSON.".to_owned(),
+                    )
+                });
+            }
+        }
+
+        if let Some((title, text)) = self.message.clone() {
+            let modal = egui::Modal::new(egui::Id::unique("settings-message")).show(ctx, |ui| {
+                ui.heading(&title);
+                ui.label(&text);
+                if ui.button("Ok").clicked() {
+                    self.message = None;
+                }
+            });
+            if modal.should_close() {
+                self.message = None;
+            }
         }
     }
 }
