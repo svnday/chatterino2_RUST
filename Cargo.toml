@@ -13,6 +13,7 @@ repository = "https://github.com/svnday/chatterino2_RUST"
 chatterino-core = { path = "crates/chatterino-core" }
 chatterino-helix = { path = "crates/chatterino-helix" }
 chatterino-irc = { path = "crates/chatterino-irc" }
+chatterino-liveupdates = { path = "crates/chatterino-liveupdates" }
 chatterino-providers = { path = "crates/chatterino-providers" }
 chatterino-twitch = { path = "crates/chatterino-twitch" }
 arboard = { version = "3", default-features = false }

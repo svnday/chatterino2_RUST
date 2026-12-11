@@ -753,6 +753,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "chatterino-liveupdates"
+version = "0.1.0"
+dependencies = [
+ "chatterino-twitch",
+ "futures-util",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+]
+
+[[package]]
 name = "chatterino-providers"
 version = "0.1.0"
 dependencies = [
