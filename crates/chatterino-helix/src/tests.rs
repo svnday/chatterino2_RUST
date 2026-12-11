@@ -1,0 +1,398 @@
+//! Tests against a tiny local HTTP server that answers with canned replies.
+
+use std::sync::{Arc, Mutex};
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+use super::*;
+
+/// A request the fake server received.
+#[derive(Debug, Clone)]
+struct Seen {
+    method: String,
+    /// Path and query, e.g. `/streams?user_login=a`.
+    target: String,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+impl Seen {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+type Reply = Box<dyn Fn(&Seen) -> (u16, String) + Send + Sync>;
+
+/// Starts a server that answers every request with `reply`; returns its
+/// base URL and the requests it saw.
+async fn serve(reply: Reply) -> (String, Arc<Mutex<Vec<Seen>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let reply = Arc::new(reply);
+    let log = seen.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let reply = reply.clone();
+            let log = log.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                // Read headers, then Content-Length bytes of body.
+                let (head_end, content_length) = loop {
+                    let n = socket.read(&mut chunk).await.unwrap();
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+                        let len = head
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())?
+                            })
+                            .unwrap_or(0);
+                        break (pos + 4, len);
+                    }
+                };
+                while buf.len() < head_end + content_length {
+                    let n = socket.read(&mut chunk).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                let mut lines = head.lines();
+                let mut first = lines.next().unwrap().split(' ');
+                let seen = Seen {
+                    method: first.next().unwrap().to_owned(),
+                    target: first.next().unwrap().to_owned(),
+                    headers: lines
+                        .filter_map(|l| l.split_once(':'))
+                        .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
+                        .collect(),
+                    body: String::from_utf8_lossy(&buf[head_end..]).to_string(),
+                };
+                let (status, body) = reply(&seen);
+                log.lock().unwrap().push(seen);
+                let response = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    (format!("http://{addr}/"), seen)
+}
+
+async fn helix(reply: Reply) -> (Helix, Arc<Mutex<Vec<Seen>>>) {
+    let (url, seen) = serve(reply).await;
+    let helix = Helix::with_base_url(chatterino_providers::http_client(), &url);
+    helix.update("clientid", "oauth:token123");
+    (helix, seen)
+}
+
+fn error(status: u16, message: &str) -> (u16, String) {
+    (
+        status,
+        serde_json::json!({ "error": "x", "status": status, "message": message }).to_string(),
+    )
+}
+
+#[tokio::test]
+async fn sends_credentials_and_parses_users() {
+    let (helix, seen) = helix(Box::new(|_| {
+        (
+            200,
+            r#"{"data":[{"id":"11148817","login":"pajlada","display_name":"pajlada","created_at":"2010-03-27T11:22:50Z","profile_image_url":"https://img/p.png"}]}"#.into(),
+        )
+    }))
+    .await;
+    let user = helix.get_user_by_name("pajlada").await.unwrap();
+    assert_eq!(user.id, "11148817");
+    assert_eq!(user.created_at, "2010-03-27T11:22:50Z");
+    assert_eq!(user.description, "", "missing fields default to empty");
+
+    let req = seen.lock().unwrap()[0].clone();
+    assert_eq!(req.method, "GET");
+    assert_eq!(req.target, "/users?login=pajlada");
+    assert_eq!(req.header("Client-ID"), Some("clientid"));
+    assert_eq!(req.header("Authorization"), Some("Bearer token123"));
+    assert_eq!(req.header("Accept"), Some("application/json"));
+}
+
+#[tokio::test]
+async fn missing_user_is_an_error() {
+    let (helix, _) = helix(Box::new(|_| (200, r#"{"data":[]}"#.into()))).await;
+    assert!(helix.get_user_by_id("1").await.is_err());
+}
+
+#[tokio::test]
+async fn streams_offline_live_and_expired_login() {
+    let (helix, seen) = helix(Box::new(|req| {
+        if req.target.contains("user_login=live") {
+            (
+                200,
+                r#"{"data":[{"id":"1","user_login":"live","game_name":"Just Chatting","type":"live","title":"hi","viewer_count":1234,"started_at":"2026-12-11T01:00:00Z","tags":["English"]}]}"#.into(),
+            )
+        } else if req.target.contains("user_login=expired") {
+            error(401, "Invalid OAuth token")
+        } else {
+            (200, r#"{"data":[]}"#.into())
+        }
+    }))
+    .await;
+    let live = helix.get_stream_by_name("live").await.unwrap().unwrap();
+    assert_eq!(live.viewer_count, 1234);
+    assert_eq!(live.kind, "live");
+    assert_eq!(live.tags, ["English"]);
+    assert!(helix.get_stream_by_name("offline").await.unwrap().is_none());
+    let err = helix.get_stream_by_name("expired").await.unwrap_err();
+    assert_eq!(err.kind, ErrorKind::UserNotAuthorized);
+    assert_eq!(err.status, Some(401));
+
+    helix.fetch_streams(&["1", "2"], &["x"]).await.unwrap();
+    assert_eq!(
+        seen.lock().unwrap().last().unwrap().target,
+        "/streams?user_id=1&user_id=2&user_login=x"
+    );
+}
+
+#[tokio::test]
+async fn followers_total_and_specified_user() {
+    let (helix, seen) = helix(Box::new(|req| {
+        if req.target.contains("broadcaster_id=bad") {
+            error(400, "Invalid broadcaster_id")
+        } else {
+            (
+                200,
+                r#"{"total":42,"data":[{"user_id":"7","user_login":"bob","user_name":"Bob","followed_at":"2020-01-01T00:00:00Z"}]}"#.into(),
+            )
+        }
+    }))
+    .await;
+    let all = helix.get_channel_followers("1", None).await.unwrap();
+    assert_eq!(all.total, 42);
+    assert!(all.specified_follower.is_none());
+    let bob = helix.get_channel_followers("1", Some("7")).await.unwrap();
+    assert_eq!(
+        bob.specified_follower.unwrap().followed_at,
+        "2020-01-01T00:00:00Z"
+    );
+    assert_eq!(
+        seen.lock().unwrap()[1].target,
+        "/channels/followers?broadcaster_id=1&user_id=7"
+    );
+    let err = helix.get_channel_followers("bad", None).await.unwrap_err();
+    assert_eq!(
+        (err.kind, err.message.as_str()),
+        (ErrorKind::Forwarded, "Invalid broadcaster_id")
+    );
+}
+
+#[tokio::test]
+async fn chatters_follow_the_cursor_until_the_limit() {
+    let (helix, seen) = helix(Box::new(|req| {
+        let body = if req.target.contains("after=page2") {
+            r#"{"data":[{"user_login":"c"}],"total":3,"pagination":{}}"#
+        } else {
+            r#"{"data":[{"user_login":"a"},{"user_login":"b"}],"total":3,"pagination":{"cursor":"page2"}}"#
+        };
+        (200, body.into())
+    }))
+    .await;
+    let all = helix.get_chatters("1", "2", 5000).await.unwrap();
+    assert_eq!(all.chatters.len(), 3);
+    assert_eq!(all.total, 3);
+    assert_eq!(
+        seen.lock().unwrap()[0].target,
+        "/chat/chatters?broadcaster_id=1&moderator_id=2&first=1000"
+    );
+    // Stops once it has enough, without fetching page 2.
+    let first = helix.get_chatters("1", "2", 2).await.unwrap();
+    assert_eq!(first.chatters.len(), 2);
+    assert_eq!(seen.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn list_errors_are_classified_like_cpp() {
+    let (helix, _) = helix(Box::new(|req| {
+        if req.target.starts_with("/chat/chatters") {
+            error(401, "Missing scope: moderator:read:chatters")
+        } else if req.target.starts_with("/moderation/moderators") {
+            error(401, "Invalid OAuth token")
+        } else {
+            error(401, "The ID in broadcaster_id must match the user ID found in the request's OAuth token.")
+        }
+    }))
+    .await;
+    assert_eq!(
+        helix.get_chatters("1", "2", 10).await.unwrap_err().kind,
+        ErrorKind::UserMissingScope
+    );
+    assert_eq!(
+        helix.get_moderators("1", 10).await.unwrap_err().kind,
+        ErrorKind::UserNotAuthorized
+    );
+    assert_eq!(
+        helix.get_channel_vips("1").await.unwrap_err().kind,
+        ErrorKind::UserNotBroadcaster
+    );
+}
+
+#[tokio::test]
+async fn ban_and_timeout_send_the_cpp_payload() {
+    let (helix, seen) = helix(Box::new(|req| {
+        if req.body.contains("\"user_id\":\"banned\"") {
+            error(
+                400,
+                "The user specified in the user_id field is already banned.",
+            )
+        } else if req.body.contains("\"user_id\":\"staff\"") {
+            error(
+                400,
+                "The user specified in the user_id field may not be banned.",
+            )
+        } else if req.body.contains("\"user_id\":\"busy\"") {
+            error(409, "conflict")
+        } else if req.body.contains("\"user_id\":\"slow\"") {
+            error(429, "slow down")
+        } else {
+            (200, r#"{"data":[]}"#.into())
+        }
+    }))
+    .await;
+    helix
+        .ban_user("1", "2", "3", Some(600), "spam")
+        .await
+        .unwrap();
+    let req = seen.lock().unwrap()[0].clone();
+    assert_eq!(req.method, "POST");
+    assert_eq!(
+        req.target,
+        "/moderation/bans?broadcaster_id=1&moderator_id=2"
+    );
+    let body: serde_json::Value = serde_json::from_str(&req.body).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({"data": {"user_id": "3", "reason": "spam", "duration": 600}})
+    );
+    helix.ban_user("1", "2", "4", None, "").await.unwrap();
+    let body: serde_json::Value = serde_json::from_str(&seen.lock().unwrap()[1].body).unwrap();
+    assert!(
+        body["data"].get("duration").is_none(),
+        "a ban has no duration"
+    );
+
+    let kind = |user: &'static str| {
+        let helix = helix.clone();
+        async move {
+            helix
+                .ban_user("1", "2", user, None, "")
+                .await
+                .unwrap_err()
+                .kind
+        }
+    };
+    assert_eq!(kind("banned").await, ErrorKind::TargetBanned);
+    assert_eq!(kind("staff").await, ErrorKind::CannotBanUser);
+    assert_eq!(kind("busy").await, ErrorKind::ConflictingOperation);
+    assert_eq!(kind("slow").await, ErrorKind::Ratelimited);
+}
+
+#[tokio::test]
+async fn unban_delete_and_automod() {
+    let (helix, seen) = helix(Box::new(|req| {
+        match (req.method.as_str(), req.target.split('?').next().unwrap()) {
+            ("DELETE", "/moderation/bans") if req.target.contains("user_id=free") => error(
+                400,
+                "The user in the user_id query parameter is not banned.",
+            ),
+            ("DELETE", "/moderation/bans") => (204, String::new()),
+            ("DELETE", "/moderation/chat") if req.target.contains("message_id=gone") => {
+                error(404, "not found")
+            }
+            ("DELETE", "/moderation/chat") => (204, String::new()),
+            ("POST", "/moderation/automod/message") if req.body.contains("done") => {
+                error(400, "already processed")
+            }
+            ("POST", "/moderation/automod/message") => (204, String::new()),
+            _ => error(500, "?"),
+        }
+    }))
+    .await;
+    helix.unban_user("1", "2", "3").await.unwrap();
+    assert_eq!(
+        seen.lock().unwrap()[0].target,
+        "/moderation/bans?broadcaster_id=1&moderator_id=2&user_id=3"
+    );
+    assert_eq!(
+        helix.unban_user("1", "2", "free").await.unwrap_err().kind,
+        ErrorKind::TargetNotBanned
+    );
+
+    helix.delete_chat_messages("1", "2", None).await.unwrap();
+    assert_eq!(
+        seen.lock().unwrap()[2].target,
+        "/moderation/chat?broadcaster_id=1&moderator_id=2",
+        "no message id clears the chat"
+    );
+    assert_eq!(
+        helix
+            .delete_chat_messages("1", "2", Some("gone"))
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::MessageUnavailable
+    );
+
+    helix
+        .manage_automod_messages("2", "m1", "ALLOW")
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_str(&seen.lock().unwrap()[4].body).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({"user_id": "2", "msg_id": "m1", "action": "ALLOW"})
+    );
+    assert_eq!(
+        helix
+            .manage_automod_messages("2", "done", "DENY")
+            .await
+            .unwrap_err()
+            .kind,
+        ErrorKind::MessageAlreadyProcessed
+    );
+}
+
+#[tokio::test]
+async fn network_errors_are_unknown() {
+    // Nothing listens on this port.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    drop(listener);
+    let helix = Helix::with_base_url(chatterino_providers::http_client(), &url);
+    let err = helix.get_user_by_id("1").await.unwrap_err();
+    assert_eq!((err.kind, err.status), (ErrorKind::Unknown, None));
+    assert!(!helix.has_credentials());
+}
+
+#[test]
+fn case_insensitive_prefixes() {
+    assert!(starts_with_ci("missing SCOPE: x", "Missing scope"));
+    assert!(!starts_with_ci("Miss", "Missing scope"));
+    assert!(!starts_with_ci("Missing scopé", "Missing scopex"));
+}

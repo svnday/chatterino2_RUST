@@ -1,0 +1,106 @@
+//! Chatterino's settings, stored in `settings.json` in the same format as
+//! the C++ app (pajlada/settings), so the files are interchangeable.
+//!
+//! Ported from `singletons/Settings.{hpp,cpp}`, `common/ChatterinoSetting.hpp`
+//! and pajlada/settings' `SettingManager` and `Backup`.
+//!
+//! ```
+//! use chatterino_settings::{Settings, keys};
+//!
+//! let mut settings = Settings::in_memory();
+//! assert!(settings.get(&keys::SHOW_TIMESTAMPS));
+//! settings.set(&keys::SHOW_TIMESTAMPS, false);
+//! assert!(!settings.get(&keys::SHOW_TIMESTAMPS));
+//! ```
+
+pub mod enums;
+pub mod keys;
+mod store;
+mod value;
+
+pub use store::{
+    BACKUP_SLOTS, BackupFile, BackupState, FILE_NAME, LoadError, SaveResult, Settings,
+    find_backups, restore_backup,
+};
+pub use value::{SettingValue, Size, TimeoutButton};
+
+/// A setting's path and default, like a C++ `ChatterinoSetting<T>`
+/// declaration. The value itself lives in [`Settings`].
+pub struct Setting<T> {
+    pub path: &'static str,
+    default: fn() -> T,
+}
+
+impl<T> Setting<T> {
+    pub const fn new(path: &'static str, default: fn() -> T) -> Self {
+        Self { path, default }
+    }
+
+    pub fn default(&self) -> T {
+        (self.default)()
+    }
+}
+
+/// `Settings::getClampedUiScale`.
+pub fn clamped_ui_scale(settings: &Settings) -> f32 {
+    settings.get(&keys::UI_SCALE).clamp(0.2, 10.0)
+}
+
+/// `Settings::setClampedUiScale`.
+pub fn set_clamped_ui_scale(settings: &mut Settings, value: f32) {
+    settings.set(&keys::UI_SCALE, value.clamp(0.2, 10.0));
+}
+
+/// `Settings::getClampedOverlayScale`.
+pub fn clamped_overlay_scale(settings: &Settings) -> f32 {
+    settings.get(&keys::OVERLAY_SCALE_FACTOR).clamp(0.2, 10.0)
+}
+
+/// `Settings::setClampedOverlayScale`.
+pub fn set_clamped_overlay_scale(settings: &mut Settings, value: f32) {
+    settings.set(&keys::OVERLAY_SCALE_FACTOR, value.clamp(0.2, 10.0));
+}
+
+/// `Settings::shouldSendHelixChat`.
+pub fn should_send_helix_chat(settings: &Settings) -> bool {
+    settings.get(&keys::CHAT_SEND_PROTOCOL) == enums::ChatSendProtocol::Helix
+}
+
+/// `Settings::isMutedChannel`: case-insensitive.
+pub fn is_muted_channel(settings: &Settings, channel: &str) -> bool {
+    settings
+        .get(&keys::MUTED_CHANNELS)
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case(channel))
+}
+
+/// `Settings::mute`: does nothing if it's already muted.
+pub fn mute_channel(settings: &mut Settings, channel: &str) {
+    if is_muted_channel(settings, channel) {
+        return;
+    }
+    let mut muted = settings.get(&keys::MUTED_CHANNELS);
+    muted.push(channel.to_owned());
+    settings.set(&keys::MUTED_CHANNELS, muted);
+}
+
+/// `Settings::unmute`: removes every case-insensitive match.
+pub fn unmute_channel(settings: &mut Settings, channel: &str) {
+    let mut muted = settings.get(&keys::MUTED_CHANNELS);
+    muted.retain(|c| !c.eq_ignore_ascii_case(channel));
+    settings.set(&keys::MUTED_CHANNELS, muted);
+}
+
+/// `Settings::toggleMutedChannel`. Returns whether the channel is now muted.
+pub fn toggle_muted_channel(settings: &mut Settings, channel: &str) -> bool {
+    if is_muted_channel(settings, channel) {
+        unmute_channel(settings, channel);
+        false
+    } else {
+        mute_channel(settings, channel);
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests;

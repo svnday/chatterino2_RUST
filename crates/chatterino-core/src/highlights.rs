@@ -1,0 +1,1227 @@
+//! Highlights: which messages get a background color, a sound, a taskbar
+//! alert, or a copy in the `/mentions` channel.
+//!
+//! Ported from `src/controllers/highlights/` (`HighlightController.cpp`,
+//! `HighlightResult.cpp`, `HighlightBlacklistUser.hpp`, `Sounds.cpp` and
+//! every type in `types/`). The JSON format is the C++ one, so a list
+//! saved under `/highlighting/highlights2` and `/highlighting/blacklist`
+//! in Chatterino's `settings.json` loads as is.
+
+use std::fmt;
+
+use chatterino_twitch::Badge;
+use fancy_regex::{Regex, RegexBuilder};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::{Map, Value};
+
+/// A color with alpha, as Qt's `QColor` stores it for highlights.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Rgba {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl Rgba {
+    pub const fn new(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self { r, g, b, a }
+    }
+
+    /// Parses a color the way `QColor(QString)` does for the forms
+    /// Chatterino writes: `#RGB`, `#RRGGBB`, `#AARRGGBB` and
+    /// `transparent`. Anything else is an invalid color.
+    pub fn parse(s: &str) -> Option<Self> {
+        if s.eq_ignore_ascii_case("transparent") {
+            return Some(Self::new(0, 0, 0, 0));
+        }
+        let hex = s.strip_prefix('#')?;
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let byte = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
+        match hex.len() {
+            3 => {
+                let n = |i: usize| u8::from_str_radix(&hex[i..=i], 16).ok().map(|v| v * 17);
+                Some(Self::new(n(0)?, n(1)?, n(2)?, 255))
+            }
+            6 => Some(Self::new(byte(0)?, byte(2)?, byte(4)?, 255)),
+            8 => Some(Self::new(byte(2)?, byte(4)?, byte(6)?, byte(0)?)),
+            _ => None,
+        }
+    }
+
+    /// `QColor::name(QColor::HexArgb)`: `#aarrggbb`.
+    pub fn to_hex_argb(self) -> String {
+        format!("#{:02x}{:02x}{:02x}{:02x}", self.a, self.r, self.g, self.b)
+    }
+}
+
+/// A built-in sound (`highlights::defaultSounds`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DefaultSound {
+    pub id: &'static str,
+    pub display_name: &'static str,
+    /// File name under `resources/sounds/`.
+    pub file: &'static str,
+}
+
+pub const DEFAULT_SOUNDS: [DefaultSound; 4] = [
+    DefaultSound {
+        id: "001-ping2",
+        display_name: "Chatterino default",
+        file: "ping2.wav",
+    },
+    DefaultSound {
+        id: "002-sadiquecat-c4-harmonic",
+        display_name: "Sadiquecat C4 Harmonic",
+        file: "sadiquecat-c4-harmonic.wav",
+    },
+    DefaultSound {
+        id: "003-cat-fox_alex-fx-jump-3",
+        display_name: "CAT-FOX_Alex FX-Jump 3",
+        file: "cat-fox_alex-8bit-fx-jump-3.wav",
+    },
+    DefaultSound {
+        id: "004-yfjesse-notification",
+        display_name: "yfjesse Notification",
+        file: "yfjesse-notification.wav",
+    },
+];
+
+/// `resolveDefaultSound`.
+pub fn resolve_default_sound(id: &str) -> Option<&'static DefaultSound> {
+    DEFAULT_SOUNDS.iter().find(|s| s.id == id)
+}
+
+/// What a matched highlight wants played.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Sound {
+    Default(&'static DefaultSound),
+    /// A custom sound, usually a `file:///` URL.
+    Custom(String),
+}
+
+/// A highlight's configured background color (`Outcome::backgroundColor`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Background {
+    Color(Rgba),
+    /// The user turned the color off (`"none"`, or any invalid color).
+    None,
+}
+
+/// What a highlight does when it matches (`highlights::Outcome`). `None`
+/// fields use the highlight type's defaults.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Outcome {
+    pub show_in_mentions: Option<bool>,
+    pub alert: Option<bool>,
+    /// `None`: the type's default sound. `Some("")`: no sound. Otherwise a
+    /// built-in sound ID or a custom sound URL.
+    pub sound: Option<String>,
+    pub background_color: Option<Background>,
+}
+
+/// The kinds of highlight (`AnyHighlight`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Kind {
+    YourUsername,
+    Whispers,
+    Announcements {
+        override_colored_announcements: Option<bool>,
+    },
+    Subscriptions,
+    ChannelPoints,
+    FirstMessage,
+    SubscribedThread,
+    AutomodCaught,
+    WatchStreak,
+    YourMessages,
+    LowTrustUser,
+    UncategorizedNotification,
+    Message {
+        pattern: String,
+        regex: Option<bool>,
+        case_sensitive: Option<bool>,
+    },
+    User {
+        username: String,
+    },
+    Badge {
+        badge_name: String,
+    },
+    /// Matches with the filter language, which isn't ported yet: kept so
+    /// it round-trips, but never matches.
+    Filter {
+        filter_text: String,
+    },
+}
+
+/// Per-type constants (`ID`, `TYPE`, `*_DEFAULT` in each `types/*.hpp`).
+#[derive(Debug, Clone, Copy)]
+pub struct TypeInfo {
+    /// The fixed ID of a built-in highlight.
+    pub builtin_id: Option<&'static str>,
+    /// The `type` of a user-defined highlight.
+    pub user_type: Option<&'static str>,
+    pub type_name: &'static str,
+    pub default_name: &'static str,
+    pub enabled: bool,
+    pub show_in_mentions: bool,
+    pub alert: bool,
+    pub sound: Option<&'static str>,
+    pub color: Rgba,
+}
+
+const MENTION_RED: Rgba = Rgba::new(127, 63, 73, 127);
+const PURPLE_SUB: Rgba = Rgba::new(196, 102, 255, 100);
+const AUTOMOD_GREY: Rgba = Rgba::new(64, 64, 64, 127);
+
+/// Announcement colors (`AnnouncementsHighlight.cpp`).
+pub const ANNOUNCEMENT_BLUE: Rgba = Rgba::new(102, 148, 255, 100);
+pub const ANNOUNCEMENT_GREEN: Rgba = Rgba::new(96, 255, 96, 100);
+pub const ANNOUNCEMENT_ORANGE: Rgba = Rgba::new(233, 210, 0, 100);
+pub const ANNOUNCEMENT_PURPLE: Rgba = Rgba::new(255, 102, 237, 100);
+
+#[allow(clippy::too_many_arguments)] // One row of the C++ constants each.
+const fn builtin(
+    id: &'static str,
+    type_name: &'static str,
+    default_name: &'static str,
+    enabled: bool,
+    show_in_mentions: bool,
+    alert: bool,
+    sound: Option<&'static str>,
+    color: Rgba,
+) -> TypeInfo {
+    TypeInfo {
+        builtin_id: Some(id),
+        user_type: None,
+        type_name,
+        default_name,
+        enabled,
+        show_in_mentions,
+        alert,
+        sound,
+        color,
+    }
+}
+
+const fn user_defined(user_type: &'static str, type_name: &'static str) -> TypeInfo {
+    TypeInfo {
+        builtin_id: None,
+        user_type: Some(user_type),
+        type_name,
+        default_name: "",
+        enabled: true,
+        show_in_mentions: true,
+        alert: true,
+        sound: None,
+        color: MENTION_RED,
+    }
+}
+
+impl Kind {
+    pub fn info(&self) -> TypeInfo {
+        use Kind::*;
+        let ping = Some("001-ping2");
+        match self {
+            YourUsername => builtin(
+                "yourusername",
+                "Your username",
+                "Your Username",
+                true,
+                true,
+                true,
+                ping,
+                MENTION_RED,
+            ),
+            Whispers => builtin(
+                "whispers",
+                "Whisper",
+                "Whispers",
+                true,
+                false,
+                false,
+                None,
+                MENTION_RED,
+            ),
+            Announcements { .. } => builtin(
+                "announcements",
+                "Announcements",
+                "Announcements",
+                true,
+                false,
+                false,
+                None,
+                ANNOUNCEMENT_PURPLE,
+            ),
+            Subscriptions => builtin(
+                "subscriptions",
+                "Subscriptions",
+                "Subscriptions",
+                true,
+                false,
+                false,
+                None,
+                PURPLE_SUB,
+            ),
+            ChannelPoints => builtin(
+                "channelpoints",
+                "Channel point redemption",
+                "Channel Point Redemptions",
+                true,
+                false,
+                false,
+                None,
+                Rgba::new(28, 126, 141, 60),
+            ),
+            FirstMessage => builtin(
+                "firstmessage",
+                "First message",
+                "First Messages",
+                true,
+                false,
+                false,
+                None,
+                Rgba::new(72, 127, 63, 60),
+            ),
+            SubscribedThread => builtin(
+                "subscribedthread",
+                "Subscribed thread",
+                "Subscribed Reply Threads",
+                true,
+                true,
+                true,
+                ping,
+                Rgba::new(143, 48, 24, 60),
+            ),
+            AutomodCaught => builtin(
+                "automodcaught",
+                "AutoMod Caught Message",
+                "AutoMod Caught Messages",
+                true,
+                false,
+                false,
+                None,
+                AUTOMOD_GREY,
+            ),
+            WatchStreak => builtin(
+                "watchstreak",
+                "Watch Streak",
+                "Watch Streaks",
+                true,
+                false,
+                false,
+                None,
+                Rgba::new(0, 130, 255, 70),
+            ),
+            YourMessages => builtin(
+                "yourmessages",
+                "Your message",
+                "Your messages",
+                false,
+                false,
+                false,
+                None,
+                Rgba::new(0, 118, 221, 115),
+            ),
+            LowTrustUser => builtin(
+                "lowtrustuser",
+                "Low trust user",
+                "Low Trust User",
+                true,
+                false,
+                false,
+                None,
+                AUTOMOD_GREY,
+            ),
+            UncategorizedNotification => builtin(
+                "uncategorizednotification",
+                "Uncategorized notification",
+                "Uncategorized Notification",
+                true,
+                false,
+                false,
+                None,
+                PURPLE_SUB,
+            ),
+            Message { .. } => user_defined("message", "Message"),
+            User { .. } => user_defined("user", "User"),
+            Badge { .. } => user_defined("badge", "Badge"),
+            Filter { .. } => user_defined("filter", "Filter"),
+        }
+    }
+
+    /// Every built-in highlight in the order a fresh install lists them
+    /// (`Settings::migrateHighlights`).
+    pub fn builtins() -> Vec<Kind> {
+        use Kind::*;
+        vec![
+            FirstMessage,
+            WatchStreak,
+            Subscriptions,
+            Whispers,
+            YourUsername,
+            YourMessages,
+            SubscribedThread,
+            Announcements {
+                override_colored_announcements: None,
+            },
+            ChannelPoints,
+            AutomodCaught,
+            LowTrustUser,
+            UncategorizedNotification,
+        ]
+    }
+
+    fn from_builtin_id(id: &str) -> Option<Kind> {
+        Self::builtins()
+            .into_iter()
+            .find(|k| k.info().builtin_id == Some(id))
+    }
+
+    /// Only user-defined highlights can be removed.
+    pub fn is_user_defined(&self) -> bool {
+        self.info().user_type.is_some()
+    }
+}
+
+/// Badges offered for badge highlights (`highlights::twitchBadges`):
+/// display name and `badgeName`.
+pub const TWITCH_BADGES: [(&str, &str); 11] = [
+    ("Broadcaster", "broadcaster"),
+    ("Admin", "admin"),
+    ("Staff", "staff"),
+    ("Moderator", "moderator"),
+    ("Lead Moderator", "lead_moderator"),
+    ("Verified", "partner"),
+    ("VIP", "vip"),
+    ("Founder", "founder"),
+    ("Subscriber", "subscriber"),
+    ("Predicted Blue", "predictions/blue-1,predictions/blue-2"),
+    ("Predicted Pink", "predictions/pink-2,predictions/pink-1"),
+];
+
+/// One row of the highlights list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Highlight {
+    /// A UUID for user-defined highlights, the fixed ID for built-ins.
+    pub id: String,
+    pub kind: Kind,
+    /// Empty means the default name.
+    pub name: String,
+    pub enabled: Option<bool>,
+    pub outcome: Outcome,
+}
+
+impl Highlight {
+    pub fn builtin(kind: Kind) -> Self {
+        Self {
+            id: kind.info().builtin_id.unwrap_or_default().to_owned(),
+            kind,
+            name: String::new(),
+            enabled: None,
+            outcome: Outcome::default(),
+        }
+    }
+
+    /// A new user-defined highlight with a random ID (`generateID`).
+    pub fn user_defined(kind: Kind) -> Self {
+        Self {
+            id: generate_id(),
+            kind,
+            name: String::new(),
+            enabled: None,
+            outcome: Outcome::default(),
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.unwrap_or(self.kind.info().enabled)
+    }
+
+    /// `getName`: the user's name for it, or a default.
+    pub fn display_name(&self) -> String {
+        if !self.name.is_empty() {
+            return self.name.clone();
+        }
+        match &self.kind {
+            Kind::Message { pattern, .. } => pattern.clone(),
+            Kind::User { username } => username.clone(),
+            Kind::Badge { badge_name } => TWITCH_BADGES
+                .iter()
+                .find(|(_, id)| id == badge_name)
+                .map(|(name, _)| (*name).to_owned())
+                .unwrap_or_default(),
+            Kind::Filter { filter_text } => filter_text.clone(),
+            kind => kind.info().default_name.to_owned(),
+        }
+    }
+
+    pub fn show_in_mentions(&self) -> bool {
+        self.outcome
+            .show_in_mentions
+            .unwrap_or(self.kind.info().show_in_mentions)
+    }
+
+    pub fn alert(&self) -> bool {
+        self.outcome.alert.unwrap_or(self.kind.info().alert)
+    }
+
+    /// `Outcome::getSoundURL`.
+    pub fn sound(&self) -> Option<Sound> {
+        match &self.outcome.sound {
+            None => self
+                .kind
+                .info()
+                .sound
+                .and_then(resolve_default_sound)
+                .map(Sound::Default),
+            Some(s) if s.is_empty() => None,
+            Some(s) => Some(match resolve_default_sound(s) {
+                Some(d) => Sound::Default(d),
+                None => Sound::Custom(s.clone()),
+            }),
+        }
+    }
+
+    /// `Outcome::getBackgroundColor`: `None` when the color is turned off.
+    pub fn background_color(&self) -> Option<Rgba> {
+        match self.outcome.background_color {
+            None => Some(self.kind.info().color),
+            Some(Background::Color(c)) => Some(c),
+            Some(Background::None) => None,
+        }
+    }
+
+    fn simple_result(&self) -> HighlightResult {
+        HighlightResult {
+            alert: self.alert(),
+            sound: self.sound(),
+            color: self.background_color(),
+            show_in_mentions: self.show_in_mentions(),
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut o = Map::new();
+        let info = self.kind.info();
+        o.insert("id".into(), self.id.clone().into());
+        if let Some(t) = info.user_type {
+            o.insert("type".into(), t.into());
+        }
+        if !self.name.is_empty() {
+            o.insert("name".into(), self.name.clone().into());
+        }
+        if let Some(e) = self.enabled {
+            o.insert("enabled".into(), e.into());
+        }
+        match &self.kind {
+            Kind::Announcements {
+                override_colored_announcements: Some(v),
+            } => {
+                o.insert("overrideColoredAnnouncements".into(), (*v).into());
+            }
+            Kind::Message {
+                pattern,
+                regex,
+                case_sensitive,
+            } => {
+                if !pattern.is_empty() {
+                    o.insert("pattern".into(), pattern.clone().into());
+                }
+                if let Some(r) = regex {
+                    o.insert("regex".into(), (*r).into());
+                }
+                if let Some(c) = case_sensitive {
+                    o.insert("caseSensitive".into(), (*c).into());
+                }
+            }
+            Kind::User { username } if !username.is_empty() => {
+                o.insert("username".into(), username.clone().into());
+            }
+            Kind::Badge { badge_name } if !badge_name.is_empty() => {
+                o.insert("badgeName".into(), badge_name.clone().into());
+            }
+            Kind::Filter { filter_text } if !filter_text.is_empty() => {
+                o.insert("filterText".into(), filter_text.clone().into());
+            }
+            _ => {}
+        }
+        let out = &self.outcome;
+        if let Some(v) = out.show_in_mentions {
+            o.insert("showInMentions".into(), v.into());
+        }
+        if let Some(v) = out.alert {
+            o.insert("alert".into(), v.into());
+        }
+        if let Some(v) = &out.sound {
+            o.insert("sound".into(), v.clone().into());
+        }
+        match out.background_color {
+            Some(Background::Color(c)) => {
+                o.insert("backgroundColor".into(), c.to_hex_argb().into());
+            }
+            Some(Background::None) => {
+                o.insert("backgroundColor".into(), "none".into());
+            }
+            None => {}
+        }
+        Value::Object(o)
+    }
+
+    /// Reads one entry. Unknown or invalid entries give `None`, and
+    /// `Settings::cleanupHighlights` drops them.
+    pub fn from_json(v: &Value) -> Option<Self> {
+        let o = v.as_object()?;
+        let s = |k: &str| o.get(k).and_then(Value::as_str).map(str::to_owned);
+        let b = |k: &str| o.get(k).and_then(Value::as_bool);
+        let id = s("id")?;
+        let kind = match s("type").as_deref() {
+            Some("message") => Kind::Message {
+                pattern: s("pattern").unwrap_or_default(),
+                regex: b("regex"),
+                case_sensitive: b("caseSensitive"),
+            },
+            Some("user") => Kind::User {
+                username: s("username").unwrap_or_default(),
+            },
+            Some("badge") => Kind::Badge {
+                badge_name: s("badgeName").unwrap_or_default(),
+            },
+            Some("filter") => Kind::Filter {
+                filter_text: s("filterText").unwrap_or_default(),
+            },
+            Some(_) => return None,
+            None => match Kind::from_builtin_id(&id)? {
+                Kind::Announcements { .. } => Kind::Announcements {
+                    override_colored_announcements: b("overrideColoredAnnouncements"),
+                },
+                k => k,
+            },
+        };
+        let outcome = Outcome {
+            show_in_mentions: b("showInMentions"),
+            alert: b("alert"),
+            sound: s("sound"),
+            background_color: s("backgroundColor").map(|c| match Rgba::parse(&c) {
+                Some(c) => Background::Color(c),
+                None => Background::None,
+            }),
+        };
+        Some(Self {
+            id,
+            kind,
+            name: s("name").unwrap_or_default(),
+            enabled: b("enabled"),
+            outcome,
+        })
+    }
+}
+
+/// A random UUID without braces, like `QUuid::createUuid()`.
+pub fn generate_id() -> String {
+    let mut bytes: [u8; 16] = std::array::from_fn(|_| fastrand::u8(..));
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
+/// A user whose messages never trigger highlights
+/// (`HighlightBlacklistUser`, the "Excluded users" list).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlacklistUser {
+    pub pattern: String,
+    pub regex: bool,
+}
+
+impl BlacklistUser {
+    pub fn is_match(&self, login: &str) -> bool {
+        if self.regex {
+            return RegexBuilder::new(&format!("(?i){}", self.pattern))
+                .build()
+                .is_ok_and(|r| r.is_match(login).unwrap_or(false));
+        }
+        login.to_lowercase() == self.pattern.to_lowercase()
+    }
+}
+
+/// Everything the Highlights settings page edits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HighlightSettings {
+    /// `/highlighting/highlights2`
+    pub highlights: Vec<Highlight>,
+    /// `/highlighting/blacklist`
+    pub blacklist: Vec<BlacklistUser>,
+}
+
+impl Default for HighlightSettings {
+    fn default() -> Self {
+        Self {
+            highlights: Kind::builtins()
+                .into_iter()
+                .map(Highlight::builtin)
+                .collect(),
+            blacklist: Vec::new(),
+        }
+    }
+}
+
+impl HighlightSettings {
+    /// `Settings::cleanupHighlights` and `recreateMissingHighlights`:
+    /// drops duplicate built-ins and adds back missing ones.
+    pub fn cleanup(&mut self) {
+        let mut seen = Vec::new();
+        self.highlights.retain(|h| {
+            if h.kind.is_user_defined() {
+                return true;
+            }
+            if seen.contains(&h.id) {
+                return false;
+            }
+            seen.push(h.id.clone());
+            true
+        });
+        for kind in Kind::builtins() {
+            let id = kind.info().builtin_id.unwrap_or_default();
+            if !seen.iter().any(|s| s == id) {
+                self.highlights.push(Highlight::builtin(kind));
+            }
+        }
+    }
+}
+
+impl Serialize for HighlightSettings {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let highlights: Vec<Value> = self.highlights.iter().map(Highlight::to_json).collect();
+        let blacklist: Vec<Value> = self
+            .blacklist
+            .iter()
+            .map(|b| serde_json::json!({ "pattern": b.pattern, "regex": b.regex }))
+            .collect();
+        serde_json::json!({ "highlights2": highlights, "blacklist": blacklist }).serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for HighlightSettings {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        let mut settings = Self {
+            highlights: match v.get("highlights2").and_then(Value::as_array) {
+                Some(list) => list.iter().filter_map(Highlight::from_json).collect(),
+                None => Self::default().highlights,
+            },
+            blacklist: v
+                .get("blacklist")
+                .and_then(Value::as_array)
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|b| {
+                            Some(BlacklistUser {
+                                pattern: b.get("pattern")?.as_str()?.to_owned(),
+                                regex: b.get("regex").and_then(Value::as_bool).unwrap_or(false),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+        };
+        settings.cleanup();
+        Ok(settings)
+    }
+}
+
+/// The merged effect of every matching highlight (`HighlightResult`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HighlightResult {
+    pub alert: bool,
+    pub sound: Option<Sound>,
+    pub color: Option<Rgba>,
+    pub show_in_mentions: bool,
+}
+
+impl HighlightResult {
+    fn full(&self) -> bool {
+        self.alert && self.sound.is_some() && self.color.is_some() && self.show_in_mentions
+    }
+}
+
+/// Message properties highlights look at (`MessageFlag`s set by the
+/// message builder before `parseHighlights`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MessageTraits {
+    pub received_whisper: bool,
+    pub subscription: bool,
+    pub announcement: bool,
+    pub announcement_color: AnnouncementColor,
+    pub first_message: bool,
+    pub redeemed: bool,
+    pub automod: bool,
+    pub low_trust: bool,
+    pub watch_streak: bool,
+    pub uncategorized_notification: bool,
+    pub subscribed_thread: bool,
+}
+
+/// `HelixAnnouncementColor`, from the `msg-param-color` tag.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AnnouncementColor {
+    #[default]
+    Primary,
+    Blue,
+    Green,
+    Orange,
+    Purple,
+}
+
+impl AnnouncementColor {
+    pub fn parse(tag: &str) -> Self {
+        match tag.to_ascii_uppercase().as_str() {
+            "BLUE" => Self::Blue,
+            "GREEN" => Self::Green,
+            "ORANGE" => Self::Orange,
+            "PURPLE" => Self::Purple,
+            _ => Self::Primary,
+        }
+    }
+}
+
+/// `HighlightCheckParams`.
+#[derive(Debug, Clone, Copy)]
+pub struct CheckParams<'a> {
+    pub sender_login: &'a str,
+    pub text: &'a str,
+    pub badges: &'a [Badge],
+    pub traits: MessageTraits,
+    /// The message is from the logged-in user.
+    pub is_self: bool,
+}
+
+enum Matcher {
+    Regex(Regex),
+    Whisper,
+    Subscription,
+    Announcement { override_colors: bool },
+    ChannelPoints,
+    FirstMessage,
+    SubscribedThread,
+    Automod,
+    WatchStreak,
+    YourMessages,
+    LowTrust,
+    Uncategorized,
+    User(String),
+    Badge(Vec<(String, Option<String>)>),
+}
+
+struct Check {
+    highlight: Highlight,
+    /// Phrase checks skip our own messages.
+    skip_self: bool,
+    matcher: Matcher,
+}
+
+/// The compiled list of enabled highlights (`HighlightController`).
+#[derive(Default)]
+pub struct HighlightController {
+    checks: Vec<Check>,
+    blacklist: Vec<BlacklistUser>,
+}
+
+impl fmt::Debug for HighlightController {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HighlightController")
+            .field("checks", &self.checks.len())
+            .finish()
+    }
+}
+
+/// `REGEX_START_BOUNDARY` + escaped text + `REGEX_END_BOUNDARY`.
+fn word_regex(text: &str, case_sensitive: bool) -> Option<Regex> {
+    let pattern = format!(r"(?:\b|\s|^){}(?:\b|\s|$)", fancy_regex::escape(text));
+    build_regex(&pattern, case_sensitive)
+}
+
+fn build_regex(pattern: &str, case_sensitive: bool) -> Option<Regex> {
+    let pattern = if case_sensitive {
+        pattern.to_owned()
+    } else {
+        format!("(?i){pattern}")
+    };
+    Regex::new(&pattern).ok()
+}
+
+impl HighlightController {
+    /// `rebuildChecks`. `current_user` is the logged-in login, `None` when
+    /// anonymous.
+    pub fn new(settings: &HighlightSettings, current_user: Option<&str>) -> Self {
+        let checks = settings
+            .highlights
+            .iter()
+            .filter(|h| h.is_enabled())
+            .filter_map(|h| {
+                let (matcher, skip_self) = match &h.kind {
+                    Kind::YourUsername => {
+                        let user = current_user.filter(|u| !u.is_empty())?;
+                        (Matcher::Regex(word_regex(user, false)?), true)
+                    }
+                    Kind::Message {
+                        pattern,
+                        regex,
+                        case_sensitive,
+                    } => {
+                        if pattern.is_empty() {
+                            return None;
+                        }
+                        let cs = case_sensitive.unwrap_or(false);
+                        let re = if regex.unwrap_or(false) {
+                            build_regex(pattern, cs)?
+                        } else {
+                            word_regex(pattern, cs)?
+                        };
+                        (Matcher::Regex(re), true)
+                    }
+                    Kind::Whispers => (Matcher::Whisper, false),
+                    Kind::Announcements {
+                        override_colored_announcements,
+                    } => (
+                        Matcher::Announcement {
+                            override_colors: override_colored_announcements.unwrap_or(false),
+                        },
+                        false,
+                    ),
+                    Kind::Subscriptions => (Matcher::Subscription, false),
+                    Kind::ChannelPoints => (Matcher::ChannelPoints, false),
+                    Kind::FirstMessage => (Matcher::FirstMessage, false),
+                    Kind::SubscribedThread => (Matcher::SubscribedThread, true),
+                    Kind::AutomodCaught => (Matcher::Automod, false),
+                    Kind::WatchStreak => (Matcher::WatchStreak, false),
+                    Kind::YourMessages => (Matcher::YourMessages, false),
+                    Kind::LowTrustUser => (Matcher::LowTrust, false),
+                    Kind::UncategorizedNotification => (Matcher::Uncategorized, false),
+                    Kind::User { username } => (Matcher::User(username.clone()), false),
+                    Kind::Badge { badge_name } => {
+                        if badge_name.is_empty() {
+                            return None;
+                        }
+                        // BadgeHighlight::rebuildBadgeCheck: "a,b" matches
+                        // either; "name/version" matches that version only.
+                        let has_versions = badge_name.contains('/');
+                        let ids = badge_name
+                            .split(',')
+                            .map(|id| match id.split_once('/') {
+                                Some((k, v)) if has_versions => (k.to_owned(), Some(v.to_owned())),
+                                _ if has_versions => (id.to_owned(), Some(String::new())),
+                                _ => (id.to_owned(), None),
+                            })
+                            .collect();
+                        (Matcher::Badge(ids), false)
+                    }
+                    // TODO: the filter language (controllers/filters).
+                    Kind::Filter { .. } => return None,
+                };
+                Some(Check {
+                    highlight: h.clone(),
+                    skip_self,
+                    matcher,
+                })
+            })
+            .collect();
+        Self {
+            checks,
+            blacklist: settings.blacklist.clone(),
+        }
+    }
+
+    /// `Settings::isBlacklistedUser`.
+    pub fn is_blacklisted(&self, login: &str) -> bool {
+        self.blacklist.iter().any(|b| b.is_match(login))
+    }
+
+    /// `MessageBuilder::parseHighlights` + `HighlightController::check`.
+    /// `None` when nothing matched (or the sender is excluded).
+    pub fn check(&self, p: &CheckParams<'_>) -> Option<HighlightResult> {
+        if self.is_blacklisted(p.sender_login) {
+            return None;
+        }
+        let mut highlighted = false;
+        let mut result = HighlightResult::default();
+        for check in &self.checks {
+            if check.skip_self && p.is_self {
+                continue;
+            }
+            let Some(r) = self.run(check, p) else {
+                continue;
+            };
+            highlighted = true;
+            result.alert |= r.alert;
+            if result.sound.is_none() {
+                result.sound = r.sound;
+            }
+            if result.color.is_none() {
+                result.color = r.color;
+            }
+            result.show_in_mentions |= r.show_in_mentions;
+            if result.full() {
+                break;
+            }
+        }
+        highlighted.then_some(result)
+    }
+
+    fn run(&self, check: &Check, p: &CheckParams<'_>) -> Option<HighlightResult> {
+        let t = &p.traits;
+        let h = &check.highlight;
+        let matched = match &check.matcher {
+            Matcher::Regex(re) => re.is_match(p.text).unwrap_or(false),
+            Matcher::Whisper => t.received_whisper,
+            Matcher::Subscription => t.subscription,
+            Matcher::ChannelPoints => t.redeemed,
+            Matcher::FirstMessage => t.first_message,
+            Matcher::SubscribedThread => t.subscribed_thread,
+            Matcher::Automod => t.automod,
+            Matcher::WatchStreak => t.watch_streak,
+            Matcher::YourMessages => p.is_self,
+            Matcher::LowTrust => t.low_trust,
+            Matcher::Uncategorized => t.uncategorized_notification,
+            Matcher::User(name) => name.eq_ignore_ascii_case(p.sender_login),
+            Matcher::Badge(ids) => p.badges.iter().any(|badge| {
+                ids.iter().any(|(key, version)| {
+                    key.eq_ignore_ascii_case(&badge.name)
+                        && version
+                            .as_ref()
+                            .is_none_or(|v| v.eq_ignore_ascii_case(&badge.version))
+                })
+            }),
+            Matcher::Announcement { override_colors } => {
+                if !t.announcement {
+                    return None;
+                }
+                let color = if *override_colors {
+                    h.background_color()
+                } else {
+                    match t.announcement_color {
+                        AnnouncementColor::Blue => Some(ANNOUNCEMENT_BLUE),
+                        AnnouncementColor::Green => Some(ANNOUNCEMENT_GREEN),
+                        AnnouncementColor::Orange => Some(ANNOUNCEMENT_ORANGE),
+                        AnnouncementColor::Purple => Some(ANNOUNCEMENT_PURPLE),
+                        AnnouncementColor::Primary => h.background_color(),
+                    }
+                };
+                return Some(HighlightResult {
+                    color,
+                    ..h.simple_result()
+                });
+            }
+        };
+        matched.then(|| h.simple_result())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn params<'a>(login: &'a str, text: &'a str) -> CheckParams<'a> {
+        CheckParams {
+            sender_login: login,
+            text,
+            badges: &[],
+            traits: MessageTraits::default(),
+            is_self: false,
+        }
+    }
+
+    fn with(h: Highlight) -> HighlightSettings {
+        let mut s = HighlightSettings::default();
+        s.highlights.push(h);
+        s
+    }
+
+    #[test]
+    fn default_list_matches_a_fresh_install() {
+        let ids: Vec<_> = HighlightSettings::default()
+            .highlights
+            .iter()
+            .map(|h| h.id.clone())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "firstmessage",
+                "watchstreak",
+                "subscriptions",
+                "whispers",
+                "yourusername",
+                "yourmessages",
+                "subscribedthread",
+                "announcements",
+                "channelpoints",
+                "automodcaught",
+                "lowtrustuser",
+                "uncategorizednotification"
+            ]
+        );
+    }
+
+    #[test]
+    fn your_username_needs_a_login_and_whole_words() {
+        let s = HighlightSettings::default();
+        assert!(
+            HighlightController::new(&s, None)
+                .check(&params("a", "hi me"))
+                .is_none()
+        );
+        let c = HighlightController::new(&s, Some("me"));
+        let r = c.check(&params("a", "hi ME!")).expect("highlighted");
+        assert!(r.alert && r.show_in_mentions);
+        assert_eq!(r.color, Some(MENTION_RED));
+        assert_eq!(r.sound, Some(Sound::Default(&DEFAULT_SOUNDS[0])));
+        assert!(c.check(&params("a", "hi meme")).is_none());
+        assert!(c.check(&params("a", "@me hello")).is_some());
+        let mut own = params("me", "it's me");
+        own.is_self = true;
+        assert!(c.check(&own).is_none(), "own messages don't ping");
+    }
+
+    #[test]
+    fn phrases_escape_unless_regex() {
+        let mut h = Highlight::user_defined(Kind::Message {
+            pattern: "a.c".into(),
+            regex: None,
+            case_sensitive: None,
+        });
+        let c = HighlightController::new(&with(h.clone()), None);
+        assert!(c.check(&params("x", "abc")).is_none());
+        assert!(c.check(&params("x", "say A.C now")).is_some());
+
+        h.kind = Kind::Message {
+            pattern: "a.c".into(),
+            regex: Some(true),
+            case_sensitive: Some(true),
+        };
+        let c = HighlightController::new(&with(h), None);
+        assert!(c.check(&params("x", "xxabcxx")).is_some());
+        assert!(c.check(&params("x", "ABC")).is_none());
+    }
+
+    #[test]
+    fn user_badge_and_blacklist() {
+        let mut s = with(Highlight::user_defined(Kind::User {
+            username: "Forsen".into(),
+        }));
+        s.highlights.push(Highlight::user_defined(Kind::Badge {
+            badge_name: "predictions/blue-1,predictions/blue-2".into(),
+        }));
+        let c = HighlightController::new(&s, None);
+        assert!(c.check(&params("forsen", "hi")).is_some());
+        let blue = [Badge {
+            name: "predictions".into(),
+            version: "blue-2".into(),
+        }];
+        let pink = [Badge {
+            name: "predictions".into(),
+            version: "pink-1".into(),
+        }];
+        let mut p = params("x", "hi");
+        p.badges = &blue;
+        assert!(c.check(&p).is_some());
+        p.badges = &pink;
+        assert!(c.check(&p).is_none());
+
+        s.blacklist.push(BlacklistUser {
+            pattern: "^for".into(),
+            regex: true,
+        });
+        let c = HighlightController::new(&s, None);
+        assert!(c.check(&params("forsen", "hi")).is_none());
+    }
+
+    #[test]
+    fn first_match_wins_per_field() {
+        let mut first = Highlight::user_defined(Kind::User {
+            username: "a".into(),
+        });
+        first.outcome.background_color = Some(Background::Color(Rgba::new(1, 2, 3, 4)));
+        first.outcome.alert = Some(false);
+        first.outcome.show_in_mentions = Some(false);
+        let mut s = HighlightSettings {
+            highlights: vec![first],
+            blacklist: vec![],
+        };
+        s.highlights.push(Highlight::user_defined(Kind::Message {
+            pattern: "hi".into(),
+            regex: None,
+            case_sensitive: None,
+        }));
+        let r = HighlightController::new(&s, None)
+            .check(&params("a", "hi"))
+            .unwrap();
+        assert_eq!(r.color, Some(Rgba::new(1, 2, 3, 4)));
+        assert!(r.alert && r.show_in_mentions, "later matches fill in");
+    }
+
+    #[test]
+    fn announcements_use_their_color() {
+        let c = HighlightController::new(&HighlightSettings::default(), None);
+        let mut p = params("a", "hi");
+        p.traits.announcement = true;
+        p.traits.announcement_color = AnnouncementColor::Green;
+        assert_eq!(c.check(&p).unwrap().color, Some(ANNOUNCEMENT_GREEN));
+        p.traits.announcement_color = AnnouncementColor::Primary;
+        assert_eq!(c.check(&p).unwrap().color, Some(ANNOUNCEMENT_PURPLE));
+    }
+
+    #[test]
+    fn reads_and_writes_the_cpp_json() {
+        let json = r##"{
+          "highlights2": [
+            {"id": "whispers", "enabled": false, "backgroundColor": "none"},
+            {"id": "6c1f", "type": "message", "pattern": "pog", "regex": true,
+             "backgroundColor": "#7f112233", "sound": "file:///C:/ping.wav"},
+            {"id": "x", "type": "unknown"},
+            {"id": "whispers"}
+          ],
+          "blacklist": [{"pattern": "nightbot", "regex": false}]
+        }"##;
+        let s: HighlightSettings = serde_json::from_str(json).unwrap();
+        assert_eq!(s.highlights[0].id, "whispers");
+        assert!(!s.highlights[0].is_enabled());
+        assert_eq!(s.highlights[0].background_color(), None);
+        let m = &s.highlights[1];
+        assert_eq!(
+            m.background_color(),
+            Some(Rgba::new(0x11, 0x22, 0x33, 0x7f))
+        );
+        assert_eq!(m.sound(), Some(Sound::Custom("file:///C:/ping.wav".into())));
+        // Invalid and duplicate entries are dropped; missing built-ins come back.
+        assert_eq!(s.highlights.len(), 2 + 11);
+        assert!(s.blacklist[0].is_match("NightBot"));
+
+        let back = serde_json::to_value(&s).unwrap();
+        assert_eq!(
+            back["highlights2"][1],
+            serde_json::json!({"id": "6c1f", "type": "message", "pattern": "pog",
+                "regex": true, "backgroundColor": "#7f112233", "sound": "file:///C:/ping.wav"})
+        );
+        let again: HighlightSettings = serde_json::from_value(back).unwrap();
+        assert_eq!(again, s);
+    }
+
+    #[test]
+    fn parses_qt_colors() {
+        assert_eq!(Rgba::parse("#fff"), Some(Rgba::new(255, 255, 255, 255)));
+        assert_eq!(Rgba::parse("#7f3f49"), Some(Rgba::new(127, 63, 73, 255)));
+        assert_eq!(Rgba::parse("none"), None);
+        assert_eq!(MENTION_RED.to_hex_argb(), "#7f7f3f49");
+    }
+}

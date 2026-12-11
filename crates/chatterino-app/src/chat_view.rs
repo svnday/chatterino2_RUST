@@ -17,7 +17,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use chatterino_core::{Channel, Message, MessageKind, Rgb, Word};
+use chatterino_core::highlights::Rgba;
+use chatterino_core::{Channel, MENTIONS_CHANNEL, Message, MessageKind, Rgb, Word};
 use chatterino_providers::{Emote, ImageSet};
 use eframe::egui::{self, Color32, FontId, Galley, Pos2, Rect, Sense, Vec2, pos2, vec2};
 
@@ -35,7 +36,6 @@ const TIMESTAMP_COLOR: Color32 = Color32::from_gray(120);
 const TEXT_COLOR: Color32 = Color32::from_gray(225);
 const SYSTEM_COLOR: Color32 = Color32::from_gray(150);
 const DISABLED_COLOR: Color32 = Color32::from_gray(95);
-const HIGHLIGHT_BG: Color32 = Color32::from_rgb(0x3A, 0x2A, 0x55);
 /// `messages.textColors.link` in the Dark theme.
 const LINK_COLOR: Color32 = Color32::from_rgb(0x42, 0x86, 0xF4);
 /// Stale layouts redone per frame outside the visible area.
@@ -74,6 +74,8 @@ pub enum ElementLink {
     Url(String),
     /// Opens the user's card; the value is their name.
     UserInfo(String),
+    /// A whisper's sender: opens their card, right click starts `/w name `.
+    UserWhisper(String),
 }
 
 /// An emote's or badge's images for "Open" and "Copy" in the context menu
@@ -116,6 +118,8 @@ pub enum ChatAction {
     OpenUserCard { user: String, channel: String },
     /// Right click on a username: add `@user` to the input.
     Mention(String),
+    /// Right click on a whisper's sender: add `/w user ` to the input.
+    Whisper(String),
     /// "Open in new split" / "Open in new tab" on a Twitch channel link.
     OpenChannel { name: String, new_tab: bool },
 }
@@ -141,7 +145,8 @@ struct Layout {
     /// after it arrives (timeouts, deletions).
     state: (bool, bool),
     height: f32,
-    highlighted: bool,
+    /// The highlight color blended over the background, if any.
+    highlight: Option<Color32>,
     items: Vec<Item>,
 }
 
@@ -193,6 +198,10 @@ impl ChatView {
                     images,
                     badges,
                     channel: &channel.name,
+                    // Channel::shouldIgnoreHighlights
+                    ignore_highlights: channel.is_special(),
+                    // ChannelView: MessageElementFlag::ChannelName
+                    show_channel_name: channel.name == MENTIONS_CHANNEL,
                     width,
                     ppp,
                 };
@@ -257,11 +266,12 @@ impl ChatView {
                             .find(|i| i.rect().translate(origin.to_vec2()).contains(p));
                         hovered = Some((msg.seq, item));
                     }
-                    if layout.highlighted {
+                    if let Some(color) = layout.highlight {
+                        // blendColors: the highlight's alpha over the background.
                         painter.rect_filled(
                             Rect::from_min_size(origin, vec2(width, layout.height)),
                             0.0,
-                            HIGHLIGHT_BG,
+                            color,
                         );
                     }
                     for item in &layout.items {
@@ -323,7 +333,7 @@ impl ChatView {
                 if response.clicked() || response.middle_clicked() {
                     match link {
                         Some(ElementLink::Url(url)) => open_url(&url),
-                        Some(ElementLink::UserInfo(user)) => {
+                        Some(ElementLink::UserInfo(user) | ElementLink::UserWhisper(user)) => {
                             actions.push(ChatAction::OpenUserCard {
                                 user,
                                 channel: channel.name.clone(),
@@ -337,6 +347,8 @@ impl ChatView {
                     if let Some(ElementLink::UserInfo(user)) = link {
                         // usernameRightClickBehavior's default, Mention.
                         actions.push(ChatAction::Mention(user));
+                    } else if let Some(ElementLink::UserWhisper(user)) = link {
+                        actions.push(ChatAction::Whisper(user));
                     } else {
                         *menu = Some(MenuTarget {
                             seq,
@@ -587,6 +599,8 @@ struct LayoutCtx<'a> {
     images: &'a mut ImageStore,
     badges: &'a Badges,
     channel: &'a str,
+    ignore_highlights: bool,
+    show_channel_name: bool,
     width: f32,
     ppp: f32,
 }
@@ -746,6 +760,10 @@ impl LayoutCtx<'_> {
         let dim = msg.disabled;
         let text_color = if dim { DISABLED_COLOR } else { TEXT_COLOR };
 
+        // MessageBuilder::appendChannelName, shown in /mentions.
+        if self.show_channel_name && !msg.channel.is_empty() && !msg.channel.starts_with('/') {
+            self.text(&mut lines, &format!("#{}", msg.channel), SYSTEM_COLOR, true);
+        }
         let time = msg.time.format(TIMESTAMP_FORMAT).to_string();
         self.text(&mut lines, &time, TIMESTAMP_COLOR, true);
 
@@ -770,12 +788,20 @@ impl LayoutCtx<'_> {
                 Some(login) if !msg.display_name.eq_ignore_ascii_case(login) => login.clone(),
                 _ => msg.display_name.clone(),
             };
-            let user = Some(ElementLink::UserInfo(user));
-            if msg.is_action {
-                self.text_with_link(&mut lines, &msg.display_name, name_color, true, user);
+            if let Some(to) = &msg.whisper_to {
+                // appendUsername for a received whisper: `sender -> me:`,
+                // the sender linked as Link::UserWhisper.
+                let link = Some(ElementLink::UserWhisper(msg.display_name.clone()));
+                self.text_with_link(&mut lines, &msg.display_name, name_color, true, link);
+                self.text(&mut lines, "->", SYSTEM_COLOR, true);
+                self.text(&mut lines, &format!("{to}:"), text_color, true);
+            } else if msg.is_action {
+                let link = Some(ElementLink::UserInfo(user));
+                self.text_with_link(&mut lines, &msg.display_name, name_color, true, link);
             } else {
                 let name = format!("{}:", msg.display_name);
-                self.text_with_link(&mut lines, &name, name_color, true, user);
+                let link = Some(ElementLink::UserInfo(user));
+                self.text_with_link(&mut lines, &name, name_color, true, link);
                 if let Some(parent) = &msg.reply_to {
                     self.text(&mut lines, &format!("↪ @{parent}"), SYSTEM_COLOR, true);
                 }
@@ -797,7 +823,10 @@ impl LayoutCtx<'_> {
             key,
             state: (msg.disabled, msg.deleted),
             height: lines.y + MARGIN_Y,
-            highlighted: msg.highlighted,
+            highlight: msg
+                .highlight_color
+                .filter(|_| msg.highlighted && !self.ignore_highlights)
+                .map(rgba),
             items: lines.items,
         }
     }
@@ -960,6 +989,10 @@ fn badge_tooltip(title: &str, badge: &chatterino_twitch::Badge, msg: &Message) -
 
 fn rgb([r, g, b]: Rgb) -> Color32 {
     Color32::from_rgb(r, g, b)
+}
+
+fn rgba(c: Rgba) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r, c.g, c.b, c.a)
 }
 
 #[cfg(test)]
