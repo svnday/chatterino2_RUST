@@ -24,7 +24,7 @@ use crate::emotes::EmoteLoader;
 use crate::images::ImageStore;
 use crate::settings_dialog::view::PageContext;
 use crate::settings_dialog::{Preference, SettingsDialog};
-use crate::split_input::{InputAction, SplitInput};
+use crate::split_input::{CompletionInput, InputAction, SplitInput};
 use chatterino_settings::{Settings, keys};
 use commands::{CommandContext, Commands};
 
@@ -121,6 +121,8 @@ pub struct ChatterinoApp {
     /// Each split's input box.
     inputs: HashMap<SplitId, SplitInput>,
     commands: Commands,
+    /// Commands offered by tab completion (`CommandSource`).
+    command_items: Vec<chatterino_core::completion::CommandItem>,
     /// The split that was clicked or typed in last (`selected split`).
     focused: Option<SplitId>,
     channel_dialog: Option<ChannelDialog>,
@@ -224,6 +226,7 @@ impl ChatterinoApp {
             saved_layout: String::new(),
             inputs: HashMap::new(),
             commands: commands::load(),
+            command_items: Vec::new(),
             focused: None,
             channel_dialog: None,
             dragging: None,
@@ -231,6 +234,7 @@ impl ChatterinoApp {
             settings_dialog: SettingsDialog::default(),
             helix,
         };
+        app.command_items = commands::completion_items(&app.commands);
         app.sync_channels();
         app
     }
@@ -1058,7 +1062,13 @@ impl ChatterinoApp {
         );
         let input_id = input_ui.make_persistent_id(("split-input-text", id));
         let input = self.inputs.entry(id).or_default();
-        let send = input.show(&mut input_ui, input_id, &hint);
+        let completion = self.state.channel(&name).map(|channel| CompletionInput {
+            channel,
+            commands: &self.command_items,
+            settings: chatterino_core::completion::CompletionSettings::default(),
+            images: &mut self.images,
+        });
+        let send = input.show(&mut input_ui, input_id, &hint, completion);
         if input_ui.ctx().memory(|m| m.has_focus(input_id)) {
             self.focused = Some(id);
         }

@@ -92,6 +92,15 @@ fn commands_path() -> Option<PathBuf> {
     settings_dir().map(|d| d.join("commands.json"))
 }
 
+/// The commands tab completion offers: custom, then built-in, then
+/// Twitch's (`CommandSource::initializeItems`).
+pub fn completion_items(commands: &Commands) -> Vec<chatterino_core::completion::CommandItem> {
+    chatterino_core::completion::command_items(
+        commands.custom_commands().iter().map(|c| c.name.as_str()),
+        commands.builtin_names().iter().map(String::as_str),
+    )
+}
+
 impl ChatterinoApp {
     /// The values custom command `{variables}` refer to.
     pub(super) fn command_env(&self, channel_name: &str) -> CommandEnv {
