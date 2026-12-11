@@ -135,6 +135,13 @@ pub struct ChatMessage {
     pub reply_parent: Option<ReplyParent>,
     /// Whether this is a message we sent, echoed back to us.
     pub is_echo: bool,
+    /// `first-msg=1`: the sender's first message in this channel.
+    pub first_message: bool,
+    /// The `msg-id` tag, e.g. `highlighted-message` for a channel point
+    /// "Highlight my message" redemption.
+    pub msg_id: Option<String>,
+    /// `custom-reward-id`: sent with a channel point reward's text.
+    pub custom_reward_id: Option<String>,
 }
 
 /// A `USERNOTICE`: subs, resubs, raids, announcements and so on.
@@ -340,6 +347,9 @@ fn parse_chat_message(msg: &IrcMessage) -> Option<ChatMessage> {
         timestamp_ms: msg.tags.get("tmi-sent-ts").and_then(|t| t.parse().ok()),
         reply_parent,
         is_echo: false,
+        first_message: msg.tags.get("first-msg") == Some("1"),
+        msg_id: tag(msg, "msg-id"),
+        custom_reward_id: tag(msg, "custom-reward-id"),
     })
 }
 
