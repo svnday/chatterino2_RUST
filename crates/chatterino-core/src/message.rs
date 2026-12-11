@@ -114,7 +114,9 @@ impl Message {
             words: text
                 .split(' ')
                 .filter(|w| !w.is_empty())
-                .map(|w| Word::Text(w.to_owned()))
+                // System messages can have links too, e.g. the sub-only
+                // mode notice's subscribe link.
+                .map(words::text_or_link)
                 .collect(),
             text: text.to_owned(),
             badge_info: Vec::new(),

@@ -16,7 +16,7 @@ use eframe::egui::{self, Align2, FontId, Sense, vec2};
 use tokio::runtime::Handle;
 
 use crate::accounts::{self, Account};
-use crate::chat_view::ChatView;
+use crate::chat_view::{ChatAction, ChatView};
 use crate::emotes::EmoteLoader;
 use crate::images::ImageStore;
 
@@ -91,6 +91,7 @@ enum SplitAction {
     Close(SplitId),
     ChangeChannel(SplitId),
     AddSibling(SplitId),
+    Chat(SplitId, ChatAction),
 }
 
 pub struct ChatterinoApp {
@@ -698,6 +699,59 @@ impl ChatterinoApp {
         }
     }
 
+    /// What a click in a split's messages asked for.
+    fn chat_action(&mut self, split: SplitId, action: ChatAction) {
+        match action {
+            // The user card comes with the UserInfoPopup port.
+            ChatAction::OpenUserCard { .. } => {}
+            ChatAction::Mention(user) => {
+                // formatUserMention with mentionUsersWithComma (on by
+                // default): a comma when the mention is the first word.
+                let input = self.inputs.entry(split).or_default();
+                let first_word = input.trim().is_empty();
+                if !input.is_empty() && !input.ends_with(' ') {
+                    input.push(' ');
+                }
+                input.push('@');
+                input.push_str(&user);
+                if first_word {
+                    input.push(',');
+                }
+                input.push(' ');
+            }
+            ChatAction::Whisper(user) => {
+                let input = self.inputs.entry(split).or_default();
+                input.push_str(&format!("/w {user} "));
+            }
+            // Split::openSplitRequested: SplitContainer::appendNewSplit.
+            ChatAction::OpenChannel {
+                name,
+                new_tab: false,
+            } => {
+                let id = self.ids.next_id();
+                self.selected_tree()
+                    .insert(Split::twitch(id, &name), None, Direction::Right);
+                self.focused = Some(id);
+                self.sync_channels();
+            }
+            // Split::joinChannelInNewTab
+            ChatAction::OpenChannel {
+                name,
+                new_tab: true,
+            } => {
+                let window = self.layout.main_window_mut();
+                window.tabs.push(Tab::new(SplitTree::default()));
+                let index = window.tabs.len() - 1;
+                self.select_tab(index);
+                let id = self.ids.next_id();
+                self.selected_tree()
+                    .insert(Split::twitch(id, &name), None, Direction::Right);
+                self.focused = Some(id);
+                self.sync_channels();
+            }
+        }
+    }
+
     /// The notebook's tab row, with the account button on the right.
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
         let mut select = None;
@@ -816,6 +870,7 @@ impl ChatterinoApp {
                     self.open_channel_dialog(id, "Change channel", false)
                 }
                 SplitAction::AddSibling(id) => self.append_new_split(Some(id)),
+                SplitAction::Chat(id, chat) => self.chat_action(id, chat),
             }
         }
     }
@@ -967,7 +1022,7 @@ impl ChatterinoApp {
                     .id_salt(("split-chat", id)),
             );
             chat_ui.set_clip_rect(chat_rect);
-            self.chat_view.show(
+            let chat_actions = self.chat_view.show(
                 &mut chat_ui,
                 id,
                 channel,
@@ -975,6 +1030,9 @@ impl ChatterinoApp {
                 &self.emotes.badges,
                 self.emotes.badge_generation,
             );
+            if let Some(chat) = chat_actions.into_iter().next() {
+                action = Some(SplitAction::Chat(id, chat));
+            }
         }
         action
     }
