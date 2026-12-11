@@ -28,17 +28,17 @@ use crate::settings_dialog::view::PageContext;
 use crate::settings_dialog::{Preference, SettingsDialog};
 use crate::split_input::{CompletionInput, InputAction, SplitInput};
 use crate::twitch_services::TwitchServices;
+use chatterino_core::highlights::HighlightSettings;
+use chatterino_core::ignores::{IgnoreSettings, ShowBlockedUsersMessages};
 use chatterino_core::split_header::{self, HeaderSettings};
 use chatterino_settings::{Settings, keys};
 use commands::{CommandContext, Commands};
 
 const TABS_KEY: &str = "tabs";
-/// Highlight settings, in Chatterino's JSON format
-/// (`/highlighting/highlights2` and `/highlighting/blacklist`). Moves to
-/// the settings store once it is wired into the app.
-const HIGHLIGHTS_KEY: &str = "highlighting";
-/// Ignored phrases (`/ignore/phrases`), likewise until the settings store.
-const IGNORE_PHRASES_KEY: &str = "ignore/phrases";
+/// Where highlights and ignored phrases were kept before `settings.json`;
+/// read once to carry them over.
+const OLD_HIGHLIGHTS_KEY: &str = "highlighting";
+const OLD_IGNORE_PHRASES_KEY: &str = "ignore/phrases";
 /// `WindowManager::WINDOW_LAYOUT_FILENAME`.
 const WINDOW_LAYOUT_FILENAME: &str = "window-layout.json";
 const HEADER_HEIGHT: f32 = 26.0;
@@ -297,6 +297,9 @@ pub struct ChatterinoApp {
     split_drag: Option<SplitDrag>,
     /// Every setting, saved in `settings.json` next to the layout.
     settings: Settings,
+    /// The settings generation highlights and ignores were last built
+    /// from (`HighlightController::rebuildChecks` on change).
+    applied_settings_generation: Option<u64>,
     /// `/accounts/current` as last applied; a change switches accounts
     /// (`currentUsername.connect` in `TwitchAccountManager::load`).
     current_username: String,
@@ -333,6 +336,7 @@ impl ChatterinoApp {
             }
             None => Settings::in_memory(),
         };
+        migrate_highlight_settings(&mut settings, cc.storage);
         // TwitchAccountManager::load: the current account from settings.
         if let Some(login) = saved.account.as_deref() {
             accounts::migrate_single_account(&mut settings, login);
@@ -394,18 +398,6 @@ impl ChatterinoApp {
             state: {
                 let mut state = ChatState::default();
                 state.status = "Connecting...".to_owned();
-                state.set_ignores(chatterino_core::ignores::IgnoreSettings {
-                    phrases: cc
-                        .storage
-                        .and_then(|s| eframe::get_value(s, IGNORE_PHRASES_KEY))
-                        .unwrap_or_default(),
-                    ..Default::default()
-                });
-                state.set_highlight_settings(
-                    cc.storage
-                        .and_then(|s| eframe::get_value(s, HIGHLIGHTS_KEY))
-                        .unwrap_or_default(),
-                );
                 state
             },
             login: LoginDialog::default(),
@@ -426,6 +418,7 @@ impl ChatterinoApp {
             dragging: None,
             split_drag: None,
             settings,
+            applied_settings_generation: None,
             current_username,
             account_popup: false,
             settings_dialog: SettingsDialog::default(),
@@ -1577,8 +1570,85 @@ impl ChatterinoApp {
     }
 }
 
+impl ChatterinoApp {
+    /// Rebuilds highlights and ignores when their settings change
+    /// (`HighlightController` listens to `sharedHighlights`; ignores are
+    /// read from the settings for every message).
+    fn apply_highlight_settings(&mut self) {
+        let generation = self.settings.generation();
+        if self.applied_settings_generation == Some(generation) {
+            return;
+        }
+        self.applied_settings_generation = Some(generation);
+        let s = &self.settings;
+        self.state
+            .set_highlight_settings(HighlightSettings::from_values(
+                s.get_raw(HighlightSettings::HIGHLIGHTS_PATH),
+                s.get_raw(HighlightSettings::BLACKLIST_PATH),
+            ));
+        let old = self.state.ignores();
+        self.state.set_ignores(IgnoreSettings {
+            phrases: s.get_serde(keys::IGNORED_MESSAGES),
+            enable_twitch_blocked_users: s.get(&keys::ENABLE_TWITCH_BLOCKED_USERS),
+            show_blocked_users_messages: ShowBlockedUsersMessages::from_setting(i64::from(
+                s.get(&keys::SHOW_BLOCKED_USERS_MESSAGES),
+            )),
+            blocked_user_ids: old.blocked_user_ids.clone(),
+            blocked_user_logins: old.blocked_user_logins.clone(),
+        });
+        self.state.inline_whispers = s.get(&keys::INLINE_WHISPERS);
+    }
+}
+
+/// `Settings::migrateHighlights`, registered as settings version 0 to 1:
+/// converts the pre-2.6 highlight settings into `/highlighting/highlights2`.
+/// Earlier Rust builds kept highlights and ignored phrases in eframe storage;
+/// those win over the legacy keys when present.
+fn migrate_highlight_settings(settings: &mut Settings, storage: Option<&dyn eframe::Storage>) {
+    settings.migrate_with(1, |s| {
+        if s.get_raw(HighlightSettings::HIGHLIGHTS_PATH).is_none() {
+            let old: Option<HighlightSettings> =
+                storage.and_then(|st| eframe::get_value(st, OLD_HIGHLIGHTS_KEY));
+            let list = match &old {
+                Some(old) => old.highlights_value(),
+                None => {
+                    let get = |path: &str| s.get_raw(path).cloned();
+                    let list = chatterino_core::highlights::migrate_legacy(&get);
+                    serde_json::to_value(HighlightSettings {
+                        highlights: list,
+                        ..HighlightSettings::default()
+                    })
+                    .ok()
+                    .and_then(|v| v.get("highlights2").cloned())
+                    .unwrap_or_default()
+                }
+            };
+            s.set_raw(HighlightSettings::HIGHLIGHTS_PATH, list);
+            if let Some(old) = old
+                && !old.blacklist.is_empty()
+                && s.get_raw(HighlightSettings::BLACKLIST_PATH).is_none()
+            {
+                s.set_raw(HighlightSettings::BLACKLIST_PATH, old.blacklist_value());
+            }
+        }
+        if s.get_raw(keys::IGNORED_MESSAGES).is_none()
+            && let Some(phrases) = storage
+                .and_then(|st| {
+                    eframe::get_value::<Vec<chatterino_core::ignores::IgnorePhrase>>(
+                        st,
+                        OLD_IGNORE_PHRASES_KEY,
+                    )
+                })
+                .filter(|p| !p.is_empty())
+        {
+            s.set_serde(keys::IGNORED_MESSAGES, &phrases);
+        }
+    });
+}
+
 impl eframe::App for ChatterinoApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.apply_highlight_settings();
         self.chat_view.fade_history = self.settings.get(&keys::FADE_MESSAGE_HISTORY);
         self.state.moderation = moderation_options(&self.settings);
         while let Ok(event) = self.events.try_recv() {
@@ -1649,8 +1719,6 @@ impl eframe::App for ChatterinoApp {
             account: None,
         };
         eframe::set_value(storage, TABS_KEY, &saved);
-        eframe::set_value(storage, HIGHLIGHTS_KEY, self.state.highlight_settings());
-        eframe::set_value(storage, IGNORE_PHRASES_KEY, &self.state.ignores().phrases);
         self.settings
             .set(&keys::FAVOURITE_EMOTES, self.favourite_emotes.clone());
         self.save_layout();
