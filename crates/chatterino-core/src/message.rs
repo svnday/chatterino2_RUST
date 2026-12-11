@@ -58,6 +58,17 @@ pub struct Message {
     /// Loaded from the recent-messages API (`MessageFlag::RecentMessage`);
     /// drawn faded like disabled messages (`fadeMessageHistory`).
     pub history: bool,
+    /// `MessageFlag::Timeout`: "x has been timed out ..." lines.
+    pub timeout: bool,
+    /// `MessageFlag::ClearChat`: "Chat has been cleared by a moderator."
+    pub clear_chat: bool,
+    /// `MessageFlag::ModerationAction`: timeouts, bans, deletions, clears.
+    pub moderation_action: bool,
+    /// `Message::timeoutUser`: who a timeout is for (`msg:<id>` for a
+    /// deletion), so repeated timeouts stack.
+    pub timeout_user: Option<String>,
+    /// `Message::count`: how many times a timeout or clear was stacked.
+    pub count: u32,
 }
 
 impl Message {
@@ -102,6 +113,11 @@ impl Message {
             deleted: false,
             disconnected_marker: false,
             history: false,
+            timeout: false,
+            clear_chat: false,
+            moderation_action: false,
+            timeout_user: None,
+            count: 1,
         }
     }
 
@@ -137,6 +153,11 @@ impl Message {
             deleted: false,
             disconnected_marker: false,
             history: false,
+            timeout: false,
+            clear_chat: false,
+            moderation_action: false,
+            timeout_user: None,
+            count: 1,
         }
     }
 }

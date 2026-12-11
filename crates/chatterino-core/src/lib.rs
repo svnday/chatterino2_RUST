@@ -15,6 +15,7 @@ pub mod links;
 pub mod live;
 pub mod live_emotes;
 mod message;
+pub mod moderation;
 pub mod paths;
 pub mod recent_messages;
 pub mod send;
@@ -309,9 +310,12 @@ impl Channel {
             TwitchEvent::Notice {
                 channel: Some(c),
                 text,
-                ..
+                msg_id,
             } if *c == self.name => {
-                self.push(Message::system(text));
+                // Our own login is only needed for channel-less notices.
+                if let Some(text) = moderation::notice_text(text, msg_id.as_deref(), None) {
+                    self.push(Message::system(&text));
+                }
             }
             TwitchEvent::UserState { channel, raw } if *channel == self.name => {
                 // IrcMessageHandler::handleUserStateMessage
@@ -341,36 +345,31 @@ impl Channel {
                 target_login,
                 duration_secs,
                 ..
-            } if *channel == self.name => match target_login {
-                Some(user) => {
-                    for msg in self.messages.iter_mut() {
-                        if msg.sender_login.as_deref() == Some(user.as_str()) {
-                            msg.disabled = true;
-                        }
+            } if *channel == self.name => {
+                // IrcMessageHandler::handleClearChatMessage
+                let style = moderation::TimeoutStackStyle::default();
+                let now = chrono::Local::now();
+                match target_login {
+                    Some(user) => self.add_or_replace_timeout(
+                        moderation::timeout_message(user, *duration_secs, now),
+                        style,
+                    ),
+                    None => {
+                        self.disable_all_messages();
+                        self.add_or_replace_clear_chat(
+                            moderation::clear_chat_message(1, now),
+                            style,
+                        );
                     }
-                    let text = match duration_secs {
-                        Some(secs) => {
-                            format!("{user} has been timed out for {}.", format_duration(*secs))
-                        }
-                        None => format!("{user} has been permanently banned."),
-                    };
-                    self.push(Message::system(&text));
                 }
-                None => self.push(Message::system("Chat has been cleared by a moderator.")),
-            },
+            }
             TwitchEvent::ClearMsg {
                 channel,
                 target_message_id,
                 ..
             } if *channel == self.name => {
-                if let Some(msg) = self
-                    .messages
-                    .iter_mut()
-                    .find(|m| m.id.as_deref() == Some(target_message_id.as_str()))
-                {
-                    msg.disabled = true;
-                    msg.deleted = true;
-                }
+                // hideDeletionActions is off by default.
+                self.delete_message(target_message_id, true);
             }
             _ => return false,
         }
@@ -577,6 +576,25 @@ impl ChatState {
                 }
             }
             ClientEvent::Event(TwitchEvent::Whisper(m)) => self.add_whisper(m),
+            // handleNoticeMessage: a notice for no channel (or `#jtv`)
+            // goes to every channel, the special ones too.
+            ClientEvent::Event(TwitchEvent::Notice {
+                channel,
+                msg_id,
+                text,
+            }) if channel.as_deref().is_none_or(|c| c == "jtv") => {
+                let Some(text) =
+                    moderation::notice_text(text, msg_id.as_deref(), self.login.as_deref())
+                else {
+                    return;
+                };
+                let msg = Message::system(&text);
+                for c in &mut self.channels {
+                    c.push(msg.clone());
+                }
+                self.mentions.push(msg.clone());
+                self.whispers.push(msg);
+            }
             ClientEvent::Event(event) => {
                 let highlighter = Highlighter {
                     controller: &self.highlights,

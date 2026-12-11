@@ -1,0 +1,394 @@
+//! Timeouts, bans, chat clears and deleted messages from IRC
+//! (`IrcMessageHandler::handleClearChatMessage` and
+//! `handleClearMessageMessage`), with Chatterino's stacking of repeated
+//! timeouts (`util/ChannelHelpers.hpp`).
+
+use chrono::{DateTime, Local, TimeDelta};
+
+use crate::{Channel, Message, MessageKind, format_duration};
+
+/// `TimeoutStackStyle`: whether repeated timeouts of one user, or
+/// repeated clears, are merged into one line with a count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TimeoutStackStyle {
+    StackHard,
+    /// Stop stacking once the user has written something since.
+    #[default]
+    DontStackBeyondUserMessage,
+    DontStack,
+}
+
+impl TimeoutStackStyle {
+    /// The `/moderation/timeoutStackStyle` setting's value.
+    pub fn from_setting(value: i64) -> Self {
+        match value {
+            0 => Self::StackHard,
+            2 => Self::DontStack,
+            _ => Self::DontStackBeyondUserMessage,
+        }
+    }
+}
+
+/// `deletedMessageLengthLimit`'s default.
+pub const DELETED_MESSAGE_LENGTH_LIMIT: usize = 50;
+
+/// How far back a new timeout or clear looks for one to stack onto.
+const STACK_LOOKBACK: usize = 20;
+const STACK_SECONDS: i64 = 5;
+
+fn moderation_message(text: &str, time: DateTime<Local>) -> Message {
+    let mut msg = Message::system(text);
+    msg.time = time;
+    msg.moderation_action = true;
+    msg
+}
+
+/// `MessageBuilder(timeoutMessage, username, durationInSeconds, ...)`.
+pub fn timeout_message(user: &str, duration_secs: Option<u64>, time: DateTime<Local>) -> Message {
+    let text = match duration_secs {
+        Some(secs) => format!("{user} has been timed out for {}.", format_duration(secs)),
+        None => format!("{user} has been permanently banned."),
+    };
+    let mut msg = moderation_message(&text, time);
+    msg.timeout = true;
+    msg.timeout_user = Some(user.to_owned());
+    msg
+}
+
+/// `MessageBuilder::makeClearChatMessage` for a clear from IRC.
+pub fn clear_chat_message(count: u32, time: DateTime<Local>) -> Message {
+    let mut text = "Chat has been cleared by a moderator.".to_owned();
+    if count > 1 {
+        text.push_str(&format!(" ({count} times)"));
+    }
+    let mut msg = moderation_message(&text, time);
+    msg.clear_chat = true;
+    msg.count = count;
+    msg
+}
+
+/// `MessageBuilder::makeDeletionMessageFromIRC`.
+pub fn deletion_message(original: &Message, length_limit: usize) -> Message {
+    let mut text = original.text.clone();
+    if length_limit > 0 && text.chars().count() > length_limit {
+        text = text.chars().take(length_limit).collect::<String>() + "…";
+    }
+    let name = if original.display_name.is_empty() {
+        original.sender_login.as_deref().unwrap_or_default()
+    } else {
+        &original.display_name
+    };
+    let mut msg = moderation_message(
+        &format!("A message from {name} was deleted: {text}"),
+        Local::now(),
+    );
+    msg.timeout_user = original.id.as_ref().map(|id| format!("msg:{id}"));
+    msg
+}
+
+/// The line to show for a `NOTICE` (`parseNoticeMessage` and
+/// `handleNoticeMessage`). `None` for notices Chatterino drops.
+pub fn notice_text(text: &str, msg_id: Option<&str>, login: Option<&str>) -> Option<String> {
+    if text
+        .get(..10)
+        .is_some_and(|p| p.eq_ignore_ascii_case("Login auth"))
+    {
+        return Some(format!(
+            "Login expired for user \"{}\"! Try adding your account again.",
+            login.unwrap_or_default()
+        ));
+    }
+    if text.starts_with("You are permanently banned ") {
+        // generateBannedMessage(true)
+        return Some(
+            "You were banned from this channel! If you believe you have been unbanned, try reconnecting."
+                .to_owned(),
+        );
+    }
+    Some(match msg_id.unwrap_or_default() {
+        "msg_timedout" => {
+            // "You are timed out for 123 more seconds."
+            let remaining = text
+                .split(' ')
+                .nth(5)
+                .and_then(|s| s.parse::<u64>().ok())
+                .map_or_else(|| "n/a".to_owned(), format_duration);
+            format!("You are timed out for {remaining}.")
+        }
+        "usage_delete" => {
+            "Usage: /delete <msg-id> - Deletes the specified message. Can't take more than one argument."
+                .to_owned()
+        }
+        "bad_delete_message_error" => {
+            "There was a problem deleting the message. It might be from another channel or too old to delete."
+                .to_owned()
+        }
+        // Hosting no longer exists.
+        "host_on" | "host_target_went_offline" => return None,
+        id @ ("room_mods" | "vips_success") => {
+            // makeListOfUsersMessage: "The VIPs of this channel are: a, b."
+            let text = if id == "vips_success" {
+                text.strip_suffix('.').unwrap_or(text)
+            } else {
+                text
+            };
+            let (prefix, users) = text.split_once(':')?;
+            let mut users: Vec<&str> = users.trim_start().split(", ").collect();
+            users.sort_by_key(|u| u.to_lowercase());
+            format!("{prefix}: {}", users.join(", "))
+        }
+        _ => text.to_owned(),
+    })
+}
+
+impl Channel {
+    /// Replaces the message at `index`, with a new seq so views lay it out
+    /// again (`Channel::replaceMessage`).
+    fn replace_at(&mut self, index: usize, mut message: Message) {
+        message.seq = self.next_seq;
+        self.next_seq += 1;
+        self.messages[index] = message;
+    }
+
+    /// `Channel::disableAllMessages`: everything but system lines and
+    /// whispers is greyed out.
+    pub fn disable_all_messages(&mut self) {
+        for msg in &mut self.messages {
+            if msg.kind == MessageKind::System || msg.whisper_to.is_some() {
+                continue;
+            }
+            msg.disabled = true;
+        }
+    }
+
+    /// `Channel::addOrReplaceTimeout` / `addOrReplaceChannelTimeout`: greys
+    /// out the user's messages, and adds the timeout line or bumps the
+    /// count of a recent one for the same user.
+    pub fn add_or_replace_timeout(&mut self, message: Message, style: TimeoutStackStyle) {
+        let user = message.timeout_user.clone();
+        let minimum_time = message.time - TimeDelta::seconds(STACK_SECONDS);
+        let mut add = true;
+        let len = self.messages.len();
+        for i in (len.saturating_sub(STACK_LOOKBACK)..len).rev() {
+            let s = &self.messages[i];
+            if s.time < minimum_time {
+                break;
+            }
+            if style == TimeoutStackStyle::DontStackBeyondUserMessage
+                && s.sender_login.is_some()
+                && s.sender_login == user
+                && !s.disabled
+                && !s.moderation_action
+            {
+                break;
+            }
+            if s.timeout && s.timeout_user == user {
+                if style == TimeoutStackStyle::DontStack {
+                    break;
+                }
+                // MessageBuilder(timeoutMessage, timeoutUser, sourceUser,
+                // channel, systemMessageText, times, time).
+                let count = s.count + 1;
+                let mut replacement = moderation_message(
+                    &format!("{} ({count} times)", message.text.trim()),
+                    message.time,
+                );
+                replacement.timeout = true;
+                replacement.timeout_user = user.clone();
+                replacement.count = count;
+                self.replace_at(i, replacement);
+                add = false;
+                break;
+            }
+        }
+        if let Some(user) = &user {
+            for msg in &mut self.messages {
+                if msg.sender_login.as_ref() == Some(user)
+                    && !msg.moderation_action
+                    && msg.whisper_to.is_none()
+                {
+                    msg.disabled = true;
+                }
+            }
+        }
+        if add {
+            self.push(message);
+        }
+    }
+
+    /// `Channel::addOrReplaceClearChat` / `addOrReplaceChannelClear`.
+    pub fn add_or_replace_clear_chat(&mut self, message: Message, style: TimeoutStackStyle) {
+        if style == TimeoutStackStyle::DontStack {
+            self.push(message);
+            return;
+        }
+        let minimum_time = message.time - TimeDelta::seconds(STACK_SECONDS);
+        let len = self.messages.len();
+        for i in (len.saturating_sub(STACK_LOOKBACK)..len).rev() {
+            let s = &self.messages[i];
+            if s.time < minimum_time {
+                break;
+            }
+            if !s.clear_chat {
+                if style == TimeoutStackStyle::DontStackBeyondUserMessage {
+                    break;
+                }
+                continue;
+            }
+            let replacement = clear_chat_message(s.count + 1, message.time);
+            self.replace_at(i, replacement);
+            return;
+        }
+        self.push(message);
+    }
+
+    /// `IrcMessageHandler::handleClearMessageMessage`: greys out the
+    /// message and says what was deleted.
+    pub fn delete_message(&mut self, id: &str, show_deletion: bool) -> bool {
+        let Some(msg) = self
+            .messages
+            .iter_mut()
+            .find(|m| m.id.as_deref() == Some(id))
+        else {
+            return false;
+        };
+        msg.disabled = true;
+        msg.deleted = true;
+        if show_deletion {
+            let deletion = deletion_message(msg, DELETED_MESSAGE_LENGTH_LIMIT);
+            self.push(deletion);
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chat(login: &str, id: &str, text: &str) -> Message {
+        let mut m = Message::system(text);
+        m.kind = MessageKind::Chat;
+        m.sender_login = Some(login.into());
+        m.display_name = login.to_uppercase();
+        m.id = Some(id.into());
+        m
+    }
+
+    fn texts(c: &Channel) -> Vec<String> {
+        c.messages.iter().map(|m| m.text.clone()).collect()
+    }
+
+    #[test]
+    fn repeated_timeouts_stack() {
+        let mut c = Channel::new("x");
+        c.push(chat("bob", "1", "hi"));
+        let now = Local::now();
+        let style = TimeoutStackStyle::default();
+        c.add_or_replace_timeout(timeout_message("bob", Some(600), now), style);
+        c.add_or_replace_timeout(timeout_message("bob", Some(600), now), style);
+        c.add_or_replace_timeout(timeout_message("bob", Some(600), now), style);
+        assert_eq!(
+            texts(&c),
+            ["hi", "bob has been timed out for 10m. (3 times)"]
+        );
+        assert!(c.messages[0].disabled);
+        assert_eq!(c.messages[1].count, 3);
+    }
+
+    #[test]
+    fn a_new_message_stops_stacking() {
+        let mut c = Channel::new("x");
+        let now = Local::now();
+        let style = TimeoutStackStyle::default();
+        c.add_or_replace_timeout(timeout_message("bob", None, now), style);
+        c.push(chat("bob", "2", "back"));
+        c.add_or_replace_timeout(timeout_message("bob", None, now), style);
+        assert_eq!(c.messages.len(), 3);
+        // StackHard ignores the user's message.
+        c.add_or_replace_timeout(
+            timeout_message("bob", None, now),
+            TimeoutStackStyle::StackHard,
+        );
+        assert_eq!(c.messages.len(), 3);
+        assert_eq!(
+            c.messages[2].text,
+            "bob has been permanently banned. (2 times)"
+        );
+    }
+
+    #[test]
+    fn old_timeouts_do_not_stack() {
+        let mut c = Channel::new("x");
+        let now = Local::now();
+        let style = TimeoutStackStyle::default();
+        c.add_or_replace_timeout(
+            timeout_message("bob", Some(1), now - TimeDelta::seconds(10)),
+            style,
+        );
+        c.add_or_replace_timeout(timeout_message("bob", Some(1), now), style);
+        assert_eq!(c.messages.len(), 2);
+    }
+
+    #[test]
+    fn clears_disable_and_stack() {
+        let mut c = Channel::new("x");
+        c.push(chat("bob", "1", "hi"));
+        c.push(Message::system("connected"));
+        let now = Local::now();
+        let style = TimeoutStackStyle::default();
+        c.disable_all_messages();
+        c.add_or_replace_clear_chat(clear_chat_message(1, now), style);
+        c.add_or_replace_clear_chat(clear_chat_message(1, now), style);
+        assert_eq!(
+            texts(&c),
+            [
+                "hi",
+                "connected",
+                "Chat has been cleared by a moderator. (2 times)"
+            ]
+        );
+        assert!(c.messages[0].disabled && !c.messages[1].disabled);
+    }
+
+    #[test]
+    fn notices() {
+        assert_eq!(
+            notice_text(
+                "You are timed out for 90 more seconds.",
+                Some("msg_timedout"),
+                None
+            )
+            .unwrap(),
+            "You are timed out for 1m 30s."
+        );
+        assert_eq!(
+            notice_text(
+                "The VIPs of this channel are: zed, Bob, alice.",
+                Some("vips_success"),
+                None
+            )
+            .unwrap(),
+            "The VIPs of this channel are: alice, Bob, zed"
+        );
+        assert_eq!(
+            notice_text("Login authentication failed", None, Some("me")).unwrap(),
+            "Login expired for user \"me\"! Try adding your account again."
+        );
+        assert!(notice_text("Now hosting x.", Some("host_on"), None).is_none());
+        assert_eq!(notice_text("hi", Some("other"), None).unwrap(), "hi");
+    }
+
+    #[test]
+    fn deletions_say_what_was_deleted() {
+        let mut c = Channel::new("x");
+        c.push(chat("bob", "abc", &"a".repeat(60)));
+        assert!(c.delete_message("abc", true));
+        assert!(c.messages[0].deleted);
+        assert_eq!(
+            c.messages[1].text,
+            format!("A message from BOB was deleted: {}…", "a".repeat(50))
+        );
+        assert!(!c.delete_message("missing", true));
+    }
+}
