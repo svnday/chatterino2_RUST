@@ -21,14 +21,14 @@ root (`Cargo.toml`, `crates/`).
 
 ## Workspace layout
 
-| Crate                  | Purpose                                                     | Status   |
-| ---------------------- | ----------------------------------------------------------- | -------- |
-| `chatterino-irc`       | IRCv3 parsing/serialization, no networking                  | Done     |
-| `chatterino-twitch`    | Twitch IRC connection, typed chat events, reconnects        | Done     |
-| `chatterino-cli`       | Terminal tool that prints chat, for testing the core        | Done     |
-| `chatterino-core`      | Message model, channels, highlights, settings               | Phase 2  |
-| `chatterino-providers` | Emote/badge providers (Twitch, BTTV, FFZ, 7TV), image cache | Phase 3  |
-| `chatterino-app`       | The egui desktop app (`chatterino` binary)                  | Phase 2+ |
+| Crate                  | Purpose                                                     | Status  |
+| ---------------------- | ----------------------------------------------------------- | ------- |
+| `chatterino-irc`       | IRCv3 parsing/serialization, no networking                  | Done    |
+| `chatterino-twitch`    | Twitch IRC connection, typed chat events, reconnects        | Done    |
+| `chatterino-cli`       | Terminal tool that prints chat, for testing the core        | Done    |
+| `chatterino-core`      | Message model, channels, highlights, settings               | Started |
+| `chatterino-providers` | Emote/badge providers (Twitch, BTTV, FFZ, 7TV), image cache | Phase 3 |
+| `chatterino-app`       | The egui desktop app (`chatterino` binary)                  | Started |
 
 ## Phases
 
@@ -59,4 +59,9 @@ Each phase ships as a series of small reviewable pull requests.
 ```sh
 cargo test --workspace
 cargo run -p chatterino-cli -- pajlada     # print a channel's chat
+cargo run -p chatterino-app -- pajlada     # open the desktop app with a tab
+
+# Offline UI development against a fake chat server:
+cargo run -p chatterino-twitch --example fake_twitch
+CHATTERINO_IRC_URL=ws://127.0.0.1:6680 cargo run -p chatterino-app -- demo
 ```

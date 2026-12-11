@@ -1,0 +1,25 @@
+[package]
+name = "chatterino-app"
+description = "Chatterino, the Twitch chat client, rebuilt in Rust with egui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "chatterino"
+path = "src/main.rs"
+
+[dependencies]
+chatterino-core.workspace = true
+chatterino-twitch.workspace = true
+chrono.workspace = true
+eframe.workspace = true
+serde.workspace = true
+tokio.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true
