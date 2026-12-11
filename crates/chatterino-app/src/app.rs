@@ -141,7 +141,11 @@ impl ChatterinoApp {
             let window = layout.main_window_mut();
             for channel in extra_channels {
                 let mut tree = SplitTree::default();
-                tree.insert(Split::twitch(ids.next_id(), channel), None, Direction::Right);
+                tree.insert(
+                    Split::twitch(ids.next_id(), channel),
+                    None,
+                    Direction::Right,
+                );
                 window.tabs.push(Tab::new(tree));
             }
             if window.tabs.is_empty() {
@@ -1041,7 +1045,11 @@ fn load_layout(path: Option<&PathBuf>, saved: &SavedTabs, ids: &mut Ids) -> Wind
         .enumerate()
         .map(|(i, channel)| {
             let mut tree = SplitTree::default();
-            tree.insert(Split::twitch(ids.next_id(), channel), None, Direction::Right);
+            tree.insert(
+                Split::twitch(ids.next_id(), channel),
+                None,
+                Direction::Right,
+            );
             let mut tab = Tab::new(tree);
             tab.selected = i == saved.selected;
             tab
