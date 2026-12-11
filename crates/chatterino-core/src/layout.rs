@@ -1,0 +1,898 @@
+//! Tabs and splits, and the `window-layout.json` file they are saved in.
+//!
+//! Ported from Chatterino:
+//!
+//! - `common/WindowDescriptors.cpp`: the JSON format (`windows`, `tabs`,
+//!   `splits2` trees of `horizontal`/`vertical` containers and `split`s).
+//! - `widgets/splits/SplitContainer.cpp`: `SplitContainer::Node`, the tree
+//!   operations (`insertSplitRelative`, `nestSplitIntoCollection`,
+//!   `insertNextToThis`, `releaseSplit`), `layout` with its flex rules and
+//!   48 px minimum, and the resize handle's flex arithmetic.
+//! - `singletons/WindowManager.cpp`: `save`/`encodeTab`.
+
+use serde_json::{Map, Value, json};
+
+/// Identifies a split while the app runs. Not saved.
+pub type SplitId = u64;
+
+/// A split: one channel's chat with its header and input.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Split {
+    pub id: SplitId,
+    /// `twitch`, `mentions`, `watching`, `whispers`, `live`, `automod`
+    /// or `misc`; empty for a split with no channel yet.
+    pub kind: String,
+    pub channel: String,
+    pub moderation_mode: bool,
+    pub filters: Vec<String>,
+    pub check_spelling: Option<bool>,
+    pub flex_h: f64,
+    pub flex_v: f64,
+}
+
+impl Split {
+    pub fn twitch(id: SplitId, channel: &str) -> Self {
+        Self {
+            id,
+            kind: if channel.is_empty() {
+                String::new()
+            } else {
+                "twitch".to_owned()
+            },
+            channel: channel.to_owned(),
+            moderation_mode: false,
+            filters: Vec::new(),
+            check_spelling: None,
+            flex_h: 1.0,
+            flex_v: 1.0,
+        }
+    }
+
+    /// The Twitch channel this split shows, if it shows one.
+    pub fn twitch_channel(&self) -> Option<&str> {
+        (self.kind == "twitch" && !self.channel.is_empty()).then_some(self.channel.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Container {
+    pub vertical: bool,
+    pub flex_h: f64,
+    pub flex_v: f64,
+    pub items: Vec<Node>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Node {
+    Split(Split),
+    Container(Container),
+}
+
+/// Which side of a split a new one goes on (`SplitDirection`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    Left,
+    Right,
+    Above,
+    Below,
+}
+
+impl Direction {
+    /// `toContainerType`: left/right means a horizontal container.
+    fn vertical(self) -> bool {
+        matches!(self, Self::Above | Self::Below)
+    }
+
+    fn after(self) -> bool {
+        matches!(self, Self::Right | Self::Below)
+    }
+}
+
+/// A rectangle in points.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Rect {
+    pub fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    fn size(&self, vertical: bool) -> f32 {
+        if vertical { self.h } else { self.w }
+    }
+}
+
+/// A draggable divider between two neighboring nodes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResizeHandle {
+    /// Path to the container's child after the divider.
+    pub path: Vec<usize>,
+    pub vertical: bool,
+    pub rect: Rect,
+    /// The two nodes' combined area, which the divider can move across.
+    pub span: Rect,
+}
+
+/// Where every split and divider goes.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Placement {
+    pub splits: Vec<(SplitId, Rect)>,
+    pub handles: Vec<ResizeHandle>,
+}
+
+/// The splits of one tab (`SplitContainer`). `None` is an empty tab.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SplitTree {
+    pub root: Option<Node>,
+}
+
+impl SplitTree {
+    pub fn splits(&self) -> Vec<&Split> {
+        fn walk<'a>(node: &'a Node, out: &mut Vec<&'a Split>) {
+            match node {
+                Node::Split(s) => out.push(s),
+                Node::Container(c) => c.items.iter().for_each(|n| walk(n, out)),
+            }
+        }
+        let mut out = Vec::new();
+        if let Some(root) = &self.root {
+            walk(root, &mut out);
+        }
+        out
+    }
+
+    pub fn split_mut(&mut self, id: SplitId) -> Option<&mut Split> {
+        let path = self.find(id)?;
+        match self.node_mut(&path)? {
+            Node::Split(s) => Some(s),
+            Node::Container(_) => None,
+        }
+    }
+
+    /// `refreshTabTitle`: the channel names, or "empty".
+    pub fn title(&self) -> String {
+        let names: Vec<&str> = self
+            .splits()
+            .iter()
+            .map(|s| s.channel.as_str())
+            .filter(|c| !c.is_empty())
+            .collect();
+        if names.is_empty() {
+            "empty".to_owned()
+        } else {
+            names.join(", ")
+        }
+    }
+
+    fn find(&self, id: SplitId) -> Option<Vec<usize>> {
+        fn walk(node: &Node, id: SplitId, path: &mut Vec<usize>) -> bool {
+            match node {
+                Node::Split(s) => s.id == id,
+                Node::Container(c) => {
+                    for (i, child) in c.items.iter().enumerate() {
+                        path.push(i);
+                        if walk(child, id, path) {
+                            return true;
+                        }
+                        path.pop();
+                    }
+                    false
+                }
+            }
+        }
+        let mut path = Vec::new();
+        walk(self.root.as_ref()?, id, &mut path).then_some(path)
+    }
+
+    fn node_mut(&mut self, path: &[usize]) -> Option<&mut Node> {
+        let mut node = self.root.as_mut()?;
+        for &i in path {
+            node = match node {
+                Node::Container(c) => c.items.get_mut(i)?,
+                Node::Split(_) => return None,
+            };
+        }
+        Some(node)
+    }
+
+    /// `SplitContainer::insertSplit`: next to `relative` if given,
+    /// otherwise added to the whole tab (`appendNewSplit`).
+    pub fn insert(&mut self, split: Split, relative: Option<SplitId>, direction: Direction) {
+        let path = match relative.and_then(|id| self.find(id)) {
+            Some(path) => path,
+            None => {
+                match &mut self.root {
+                    None => self.root = Some(Node::Split(split)),
+                    Some(root) => nest(root, split, direction),
+                }
+                return;
+            }
+        };
+        // insertSplitRelative
+        if path.is_empty() {
+            nest(self.root.as_mut().expect("found"), split, direction);
+            return;
+        }
+        let (index, parent_path) = path.split_last().expect("not empty");
+        let Some(Node::Container(parent)) = self.node_mut(parent_path) else {
+            return;
+        };
+        if parent.vertical == direction.vertical() {
+            // insertNextToThis
+            let at = if direction.after() { index + 1 } else { *index };
+            parent.items.insert(at, Node::Split(split));
+        } else {
+            nest(&mut parent.items[*index], split, direction);
+        }
+    }
+
+    /// `releaseSplit`: takes a split out. A container left with one child
+    /// becomes that child.
+    pub fn remove(&mut self, id: SplitId) -> Option<Split> {
+        let path = self.find(id)?;
+        let Some((index, parent_path)) = path.split_last() else {
+            return match self.root.take() {
+                Some(Node::Split(s)) => Some(s),
+                other => {
+                    self.root = other;
+                    None
+                }
+            };
+        };
+        let parent = self.node_mut(parent_path)?;
+        let Node::Container(container) = parent else {
+            return None;
+        };
+        let Node::Split(removed) = container.items.remove(*index) else {
+            return None;
+        };
+        if container.items.len() == 1 {
+            // The parent takes on its last child's type and contents but
+            // keeps its own flex.
+            let (flex_h, flex_v) = (container.flex_h, container.flex_v);
+            let mut only = container.items.pop().expect("one left");
+            match &mut only {
+                Node::Split(s) => (s.flex_h, s.flex_v) = (flex_h, flex_v),
+                Node::Container(c) => (c.flex_h, c.flex_v) = (flex_h, flex_v),
+            }
+            *parent = only;
+        }
+        Some(removed)
+    }
+
+    /// `Node::layout`: places every split inside `area`. Like Chatterino it
+    /// also normalizes the flex values it walks over, so they are saved
+    /// the same way.
+    pub fn layout(&mut self, area: Rect, scale: f32) -> Placement {
+        let mut placement = Placement::default();
+        if let Some(root) = &mut self.root {
+            layout_node(root, area, scale, &mut Vec::new(), &mut placement);
+        }
+        placement
+    }
+
+    /// `ResizeHandle::mouseMoveEvent`: moves the divider before the node at
+    /// `handle.path` to `pointer` (x for side-by-side, y for stacked).
+    pub fn drag_handle(&mut self, handle: &ResizeHandle, pointer: f32) {
+        let Some((index, parent_path)) = handle.path.split_last() else {
+            return;
+        };
+        if *index == 0 {
+            return;
+        }
+        let Some(Node::Container(parent)) = self.node_mut(parent_path) else {
+            return;
+        };
+        let (start, len) = if handle.vertical {
+            (handle.span.y, handle.span.h)
+        } else {
+            (handle.span.x, handle.span.w)
+        };
+        if len <= 0.0 {
+            return;
+        }
+        let fraction = f64::from(((pointer - start) / len).clamp(0.0, 1.0));
+        let vertical = handle.vertical;
+        let total = *flex_mut(&mut parent.items[index - 1], vertical)
+            + *flex_mut(&mut parent.items[*index], vertical);
+        let before = total * fraction;
+        *flex_mut(&mut parent.items[index - 1], vertical) = before;
+        *flex_mut(&mut parent.items[*index], vertical) = total - before;
+    }
+}
+
+fn flex_mut(node: &mut Node, vertical: bool) -> &mut f64 {
+    match (node, vertical) {
+        (Node::Split(s), true) => &mut s.flex_v,
+        (Node::Split(s), false) => &mut s.flex_h,
+        (Node::Container(c), true) => &mut c.flex_v,
+        (Node::Container(c), false) => &mut c.flex_h,
+    }
+}
+
+/// `nestSplitIntoCollection`.
+fn nest(node: &mut Node, split: Split, direction: Direction) {
+    if let Node::Container(c) = node
+        && c.vertical == direction.vertical()
+    {
+        c.items.push(Node::Split(split));
+        return;
+    }
+    // Wrap this node in a new container that takes its place (and flex);
+    // the moved node starts over with flex 1.
+    let (flex_h, flex_v) = match node {
+        Node::Split(s) => (s.flex_h, s.flex_v),
+        Node::Container(c) => (c.flex_h, c.flex_v),
+    };
+    let placeholder = Node::Container(Container {
+        vertical: direction.vertical(),
+        flex_h,
+        flex_v,
+        items: Vec::new(),
+    });
+    let mut moved = std::mem::replace(node, placeholder);
+    match &mut moved {
+        Node::Split(s) => (s.flex_h, s.flex_v) = (1.0, 1.0),
+        Node::Container(c) => (c.flex_h, c.flex_v) = (1.0, 1.0),
+    }
+    let Node::Container(c) = node else {
+        unreachable!()
+    };
+    if direction.after() {
+        c.items = vec![moved, Node::Split(split)];
+    } else {
+        c.items = vec![Node::Split(split), moved];
+    }
+}
+
+fn layout_node(
+    node: &mut Node,
+    rect: Rect,
+    scale: f32,
+    path: &mut Vec<usize>,
+    out: &mut Placement,
+) {
+    let c = match node {
+        Node::Split(s) => {
+            // rect.marginsRemoved(QMargins(1, 1, 0, 0))
+            out.splits.push((
+                s.id,
+                Rect::new(rect.x + 1.0, rect.y + 1.0, rect.w - 1.0, rect.h - 1.0),
+            ));
+            return;
+        }
+        Node::Container(c) => c,
+    };
+    let vertical = c.vertical;
+    let min_size = 48.0 * scale;
+    let flex_of = |n: &Node| -> f64 {
+        let f = match (n, vertical) {
+            (Node::Split(s), true) => s.flex_v,
+            (Node::Split(s), false) => s.flex_h,
+            (Node::Container(c), true) => c.flex_v,
+            (Node::Container(c), false) => c.flex_h,
+        };
+        f.max(0.0)
+    };
+    let size = rect.size(vertical);
+    let total_flex = c.items.iter().map(flex_of).sum::<f64>().max(0.0001);
+    let wanted = |n: &Node| ((f64::from(size) / total_flex * flex_of(n)) as f32).max(min_size);
+    let total_size = c.items.iter().map(wanted).sum::<f32>().max(0.0001);
+    let multiplier = size / total_size;
+    let count = c.items.len();
+    let end = if vertical {
+        rect.y + rect.h
+    } else {
+        rect.x + rect.w
+    };
+    let mut pos = if vertical { rect.y } else { rect.x };
+    let mut previous: Option<Rect> = None;
+    for (i, child) in c.items.iter_mut().enumerate() {
+        let len = if i + 1 == count {
+            end - pos
+        } else {
+            (wanted(child) * multiplier).round()
+        };
+        let child_rect = if vertical {
+            Rect::new(rect.x, pos, rect.w, len)
+        } else {
+            Rect::new(pos, rect.y, len, rect.h)
+        };
+        path.push(i);
+        if let Some(prev) = previous {
+            let handle = if vertical {
+                Rect::new(rect.x, pos - 4.0, rect.w, 8.0)
+            } else {
+                Rect::new(pos - 4.0, rect.y, 8.0, rect.h)
+            };
+            let span = if vertical {
+                Rect::new(rect.x, prev.y, rect.w, prev.h + len)
+            } else {
+                Rect::new(prev.x, rect.y, prev.w + len, rect.h)
+            };
+            out.handles.push(ResizeHandle {
+                path: path.clone(),
+                vertical,
+                rect: handle,
+                span,
+            });
+        }
+        layout_node(child, child_rect, scale, path, out);
+        path.pop();
+        // Normalize flex so the children's flex adds up to their count.
+        let normalized = flex_of(child) / total_flex * count as f64;
+        match (child, vertical) {
+            (Node::Split(s), true) => (s.flex_v, s.flex_h) = (normalized, 1.0),
+            (Node::Split(s), false) => (s.flex_h, s.flex_v) = (normalized, 1.0),
+            (Node::Container(c), true) => (c.flex_v, c.flex_h) = (normalized, 1.0),
+            (Node::Container(c), false) => (c.flex_h, c.flex_v) = (normalized, 1.0),
+        }
+        previous = Some(child_rect);
+        pos += len;
+    }
+}
+
+/// One tab of a window (`TabDescriptor`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tab {
+    pub custom_title: Option<String>,
+    pub selected: bool,
+    pub highlights_enabled: bool,
+    pub always_show: bool,
+    pub splits: SplitTree,
+}
+
+impl Tab {
+    pub fn new(splits: SplitTree) -> Self {
+        Self {
+            custom_title: None,
+            selected: false,
+            highlights_enabled: true,
+            always_show: false,
+            splits,
+        }
+    }
+
+    pub fn title(&self) -> String {
+        self.custom_title
+            .clone()
+            .unwrap_or_else(|| self.splits.title())
+    }
+}
+
+/// A window (`WindowDescriptor`). Only the main window is used so far;
+/// popups are kept so saving doesn't lose them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Window {
+    pub main: bool,
+    /// `maximized`, `minimized`, or `None`.
+    pub state: Option<String>,
+    pub geometry: Option<[i64; 4]>,
+    pub tabs: Vec<Tab>,
+    /// Keys we don't use, written back unchanged.
+    pub extra: Map<String, Value>,
+}
+
+impl Window {
+    pub fn main(tabs: Vec<Tab>) -> Self {
+        Self {
+            main: true,
+            state: None,
+            geometry: None,
+            tabs,
+            extra: Map::new(),
+        }
+    }
+}
+
+/// The whole `window-layout.json`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct WindowLayout {
+    pub windows: Vec<Window>,
+}
+
+/// Hands out split IDs.
+#[derive(Debug, Default)]
+pub struct Ids(SplitId);
+
+impl Ids {
+    pub fn next_id(&mut self) -> SplitId {
+        self.0 += 1;
+        self.0
+    }
+}
+
+impl WindowLayout {
+    /// `WindowLayout::loadFromFile`, from the file's text.
+    pub fn parse(text: &str, ids: &mut Ids) -> Result<Self, String> {
+        let root: Value =
+            serde_json::from_str(text).map_err(|e| format!("Failed to parse JSON: {e}"))?;
+        let root = root.as_object().ok_or("Root element is not an object")?;
+        let windows = root
+            .get("windows")
+            .and_then(Value::as_array)
+            .ok_or("Root object does not contain a 'windows' array")?;
+        let mut layout = Self::default();
+        let mut has_main = false;
+        for window in windows {
+            let Some(obj) = window.as_object() else {
+                continue;
+            };
+            // Only the first main window is the main one; later ones are
+            // opened as popups.
+            let mut main = obj.get("type").and_then(Value::as_str) == Some("main");
+            if main && has_main {
+                main = false;
+            }
+            has_main |= main;
+            let int = |k: &str| obj.get(k).and_then(Value::as_i64);
+            let geometry = match (int("x"), int("y"), int("width"), int("height")) {
+                (Some(x), Some(y), Some(w), Some(h)) => Some([x, y, w, h]),
+                _ => None,
+            };
+            let tabs = obj
+                .get("tabs")
+                .and_then(Value::as_array)
+                .map(|tabs| tabs.iter().map(|t| parse_tab(t, ids)).collect())
+                .unwrap_or_default();
+            let mut extra = obj.clone();
+            for key in ["type", "state", "x", "y", "width", "height", "tabs"] {
+                extra.remove(key);
+            }
+            layout.windows.push(Window {
+                main,
+                state: obj.get("state").and_then(Value::as_str).map(str::to_owned),
+                geometry,
+                tabs,
+                extra,
+            });
+        }
+        Ok(layout)
+    }
+
+    /// `WindowManager::save`.
+    pub fn to_json(&self) -> String {
+        let windows: Vec<Value> = self
+            .windows
+            .iter()
+            .map(|w| {
+                let mut obj = w.extra.clone();
+                obj.insert("type".into(), json!(if w.main { "main" } else { "popup" }));
+                if let Some(state) = &w.state {
+                    obj.insert("state".into(), json!(state));
+                }
+                if let Some([x, y, width, height]) = w.geometry {
+                    obj.insert("x".into(), json!(x));
+                    obj.insert("y".into(), json!(y));
+                    obj.insert("width".into(), json!(width));
+                    obj.insert("height".into(), json!(height));
+                }
+                obj.insert(
+                    "tabs".into(),
+                    Value::Array(w.tabs.iter().map(encode_tab).collect()),
+                );
+                Value::Object(obj)
+            })
+            .collect();
+        serde_json::to_string_pretty(&json!({ "windows": windows })).expect("valid JSON")
+    }
+
+    pub fn main_window_mut(&mut self) -> &mut Window {
+        if let Some(i) = self.windows.iter().position(|w| w.main) {
+            return &mut self.windows[i];
+        }
+        self.windows.insert(0, Window::main(Vec::new()));
+        &mut self.windows[0]
+    }
+}
+
+fn parse_tab(value: &Value, ids: &mut Ids) -> Tab {
+    let obj = value.as_object();
+    let get = |k: &str| obj.and_then(|o| o.get(k));
+    let root = get("splits2")
+        .and_then(Value::as_object)
+        .filter(|o| !o.is_empty())
+        .and_then(|o| match o.get("type").and_then(Value::as_str) {
+            Some("split") => Some(Node::Split(parse_split(o, ids))),
+            Some("horizontal" | "vertical") => Some(Node::Container(parse_container(o, ids))),
+            _ => None,
+        })
+        // A container with nothing in it is an empty tab.
+        .filter(|n| !matches!(n, Node::Container(c) if c.items.is_empty()));
+    Tab {
+        custom_title: get("title").and_then(Value::as_str).map(str::to_owned),
+        selected: get("selected").and_then(Value::as_bool).unwrap_or(false),
+        highlights_enabled: get("highlightsEnabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        always_show: get("alwaysShow").and_then(Value::as_bool).unwrap_or(false),
+        splits: SplitTree { root },
+    }
+}
+
+fn flex(obj: &Map<String, Value>, key: &str) -> f64 {
+    obj.get(key).and_then(Value::as_f64).unwrap_or(1.0)
+}
+
+fn parse_split(obj: &Map<String, Value>, ids: &mut Ids) -> Split {
+    let data = obj.get("data").and_then(Value::as_object);
+    let data_str = |k: &str| {
+        data.and_then(|d| d.get(k))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let channel = if data.is_some_and(|d| d.contains_key("channel")) {
+        data_str("channel")
+    } else {
+        data_str("name")
+    };
+    Split {
+        id: ids.next_id(),
+        kind: data_str("type"),
+        channel,
+        moderation_mode: obj
+            .get("moderationMode")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        filters: obj
+            .get("filters")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        check_spelling: obj.get("checkSpelling").and_then(Value::as_bool),
+        flex_h: flex(obj, "flexh"),
+        flex_v: flex(obj, "flexv"),
+    }
+}
+
+fn parse_container(obj: &Map<String, Value>, ids: &mut Ids) -> Container {
+    let items = obj
+        .get("items")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_object)
+                .map(|o| {
+                    if o.get("type").and_then(Value::as_str) == Some("split") {
+                        Node::Split(parse_split(o, ids))
+                    } else {
+                        Node::Container(parse_container(o, ids))
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Container {
+        vertical: obj.get("type").and_then(Value::as_str) == Some("vertical"),
+        flex_h: flex(obj, "flexh"),
+        flex_v: flex(obj, "flexv"),
+        items,
+    }
+}
+
+fn encode_tab(tab: &Tab) -> Value {
+    let mut obj = Map::new();
+    if let Some(title) = &tab.custom_title {
+        obj.insert("title".into(), json!(title));
+    }
+    if tab.selected {
+        obj.insert("selected".into(), json!(true));
+    }
+    obj.insert("highlightsEnabled".into(), json!(tab.highlights_enabled));
+    obj.insert("alwaysShow".into(), json!(tab.always_show));
+    // buildDescriptor of an empty tab is a container with no items.
+    let root = match &tab.splits.root {
+        Some(node) => encode_node(node),
+        None => json!({"type": "horizontal", "flexh": 1.0, "flexv": 1.0, "items": []}),
+    };
+    obj.insert("splits2".into(), root);
+    Value::Object(obj)
+}
+
+fn encode_node(node: &Node) -> Value {
+    match node {
+        Node::Split(s) => encode_split(s),
+        Node::Container(c) => json!({
+            "type": if c.vertical { "vertical" } else { "horizontal" },
+            "flexh": c.flex_h,
+            "flexv": c.flex_v,
+            "items": c.items.iter().map(encode_node).collect::<Vec<_>>(),
+        }),
+    }
+}
+
+fn encode_split(s: &Split) -> Value {
+    let mut data = Map::new();
+    data.insert("type".into(), json!(s.kind));
+    if !s.channel.is_empty() {
+        data.insert("name".into(), json!(s.channel));
+    }
+    let mut obj = Map::new();
+    obj.insert("type".into(), json!("split"));
+    obj.insert("moderationMode".into(), json!(s.moderation_mode));
+    obj.insert("data".into(), Value::Object(data));
+    obj.insert("filters".into(), json!(s.filters));
+    if let Some(check) = s.check_spelling {
+        obj.insert("checkSpelling".into(), json!(check));
+    }
+    obj.insert("flexh".into(), json!(s.flex_h));
+    obj.insert("flexv".into(), json!(s.flex_v));
+    Value::Object(obj)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tree(ids: &mut Ids, names: &[&str]) -> SplitTree {
+        let mut t = SplitTree::default();
+        for n in names {
+            t.insert(Split::twitch(ids.next_id(), n), None, Direction::Right);
+        }
+        t
+    }
+
+    fn channels(node: &Node) -> String {
+        match node {
+            Node::Split(s) => s.channel.clone(),
+            Node::Container(c) => format!(
+                "{}({})",
+                if c.vertical { "v" } else { "h" },
+                c.items.iter().map(channels).collect::<Vec<_>>().join(" ")
+            ),
+        }
+    }
+
+    #[test]
+    fn appending_splits_goes_side_by_side() {
+        let mut ids = Ids::default();
+        let t = tree(&mut ids, &["a", "b", "c"]);
+        assert_eq!(channels(t.root.as_ref().unwrap()), "h(a b c)");
+        assert_eq!(t.title(), "a, b, c");
+    }
+
+    #[test]
+    fn inserting_below_nests_a_vertical_container() {
+        let mut ids = Ids::default();
+        let mut t = tree(&mut ids, &["a", "b"]);
+        let b = t.splits()[1].id;
+        t.insert(Split::twitch(ids.next_id(), "c"), Some(b), Direction::Below);
+        assert_eq!(channels(t.root.as_ref().unwrap()), "h(a v(b c))");
+        // Appending to the tab adds to the horizontal root.
+        t.insert(Split::twitch(ids.next_id(), "d"), None, Direction::Right);
+        assert_eq!(channels(t.root.as_ref().unwrap()), "h(a v(b c) d)");
+        // Above a split inside the vertical container inserts next to it.
+        let c = t.splits()[2].id;
+        t.insert(Split::twitch(ids.next_id(), "e"), Some(c), Direction::Above);
+        assert_eq!(channels(t.root.as_ref().unwrap()), "h(a v(b e c) d)");
+    }
+
+    #[test]
+    fn removing_collapses_single_child_containers() {
+        let mut ids = Ids::default();
+        let mut t = tree(&mut ids, &["a", "b"]);
+        let b = t.splits()[1].id;
+        t.insert(Split::twitch(ids.next_id(), "c"), Some(b), Direction::Below);
+        let c = t.splits()[2].id;
+        assert_eq!(t.remove(c).unwrap().channel, "c");
+        assert_eq!(channels(t.root.as_ref().unwrap()), "h(a b)");
+        let a = t.splits()[0].id;
+        t.remove(a);
+        assert_eq!(channels(t.root.as_ref().unwrap()), "b");
+        t.remove(b);
+        assert_eq!(t.root, None);
+        assert_eq!(t.title(), "empty");
+    }
+
+    #[test]
+    fn layout_divides_by_flex_with_a_minimum() {
+        let mut ids = Ids::default();
+        let mut t = tree(&mut ids, &["a", "b"]);
+        let p = t.layout(Rect::new(0.0, 0.0, 400.0, 300.0), 1.0);
+        assert_eq!(p.splits[0].1, Rect::new(1.0, 1.0, 199.0, 299.0));
+        assert_eq!(p.splits[1].1, Rect::new(201.0, 1.0, 199.0, 299.0));
+        assert_eq!(p.handles.len(), 1);
+        assert_eq!(p.handles[0].rect, Rect::new(196.0, 0.0, 8.0, 300.0));
+
+        // Drag the divider to 100: flex 0.5 / 1.5.
+        let handle = p.handles[0].clone();
+        t.drag_handle(&handle, 100.0);
+        let p = t.layout(Rect::new(0.0, 0.0, 400.0, 300.0), 1.0);
+        assert_eq!(p.splits[0].1.w, 99.0);
+        assert_eq!(p.splits[1].1.x, 101.0);
+
+        // A split dragged to nothing still asks for 48 px, scaled down with
+        // the rest to fit: 48 * 400 / 448.
+        t.drag_handle(&p.handles[0].clone(), 0.0);
+        let p = t.layout(Rect::new(0.0, 0.0, 400.0, 300.0), 1.0);
+        assert_eq!(p.splits[0].1.w, 42.0, "{:?}", p.splits);
+    }
+
+    #[test]
+    fn reads_and_writes_chatterino_layouts() {
+        let text = r#"{"windows":[{"type":"main","x":10,"y":20,"width":800,"height":600,
+            "emotePopup":{"x":0,"y":0,"width":300,"height":500},
+            "tabs":[{"highlightsEnabled":true,"selected":true,"splits2":{"type":"horizontal",
+              "flexh":1,"flexv":1,"items":[
+                {"type":"split","moderationMode":false,"data":{"type":"twitch","name":"forsen"},"filters":[],"flexh":1.5,"flexv":1},
+                {"type":"vertical","flexh":0.5,"flexv":1,"items":[
+                  {"type":"split","data":{"type":"mentions"},"filters":[],"flexh":1,"flexv":1},
+                  {"type":"split","data":{"type":"twitch","channel":"pajlada"},"flexh":1,"flexv":1}]}]}},
+              {"title":"Mine","splits2":{"type":"split","data":{"type":"twitch","name":"xqc"}}}]},
+            {"type":"main","tabs":[]}]}"#;
+        let mut ids = Ids::default();
+        let layout = WindowLayout::parse(text, &mut ids).unwrap();
+        assert_eq!(layout.windows.len(), 2);
+        assert!(layout.windows[0].main);
+        assert!(
+            !layout.windows[1].main,
+            "only the first main window is main"
+        );
+        let w = &layout.windows[0];
+        assert_eq!(w.geometry, Some([10, 20, 800, 600]));
+        assert!(w.extra.contains_key("emotePopup"));
+        assert_eq!(w.tabs[0].title(), "forsen, pajlada");
+        assert!(w.tabs[0].selected);
+        assert_eq!(w.tabs[1].title(), "Mine");
+        let splits = w.tabs[0].splits.splits();
+        assert_eq!(splits[0].flex_h, 1.5);
+        assert_eq!(splits[1].kind, "mentions");
+        assert_eq!(splits[2].twitch_channel(), Some("pajlada"));
+
+        // Round trip.
+        let again = WindowLayout::parse(&layout.to_json(), &mut Ids::default()).unwrap();
+        let strip = |l: &WindowLayout| {
+            let mut l = l.clone();
+            for w in &mut l.windows {
+                for t in &mut w.tabs {
+                    let mut ids = Ids::default();
+                    fn renumber(n: &mut Node, ids: &mut Ids) {
+                        match n {
+                            Node::Split(s) => s.id = ids.next_id(),
+                            Node::Container(c) => c.items.iter_mut().for_each(|n| renumber(n, ids)),
+                        }
+                    }
+                    if let Some(r) = &mut t.splits.root {
+                        renumber(r, &mut ids);
+                    }
+                }
+            }
+            l
+        };
+        assert_eq!(strip(&again), strip(&layout));
+    }
+
+    #[test]
+    fn empty_tabs_round_trip() {
+        let layout = WindowLayout {
+            windows: vec![Window::main(vec![Tab::new(SplitTree::default())])],
+        };
+        let json = layout.to_json();
+        assert!(json.contains(r#""items": []"#), "{json}");
+        let again = WindowLayout::parse(&json, &mut Ids::default()).unwrap();
+        assert_eq!(again.windows[0].tabs[0].splits.root, None);
+        // A split with no channel yet is kept.
+        let text = r#"{"windows":[{"type":"main","tabs":[{"splits2":{"type":"split","data":{"type":""}}}]}]}"#;
+        let layout = WindowLayout::parse(text, &mut Ids::default()).unwrap();
+        let split = layout.windows[0].tabs[0].splits.splits()[0].clone();
+        assert_eq!(split.twitch_channel(), None);
+    }
+
+    #[test]
+    fn rejects_bad_files() {
+        assert!(WindowLayout::parse("[]", &mut Ids::default()).is_err());
+        assert!(WindowLayout::parse("{}", &mut Ids::default()).is_err());
+        assert!(WindowLayout::parse("nope", &mut Ids::default()).is_err());
+    }
+}
