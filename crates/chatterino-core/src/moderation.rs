@@ -29,6 +29,27 @@ impl TimeoutStackStyle {
     }
 }
 
+/// The settings that change how moderation shows up in chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModerationOptions {
+    /// `timeoutStackStyle`.
+    pub stack_style: TimeoutStackStyle,
+    /// `!hideDeletionActions`.
+    pub show_deletions: bool,
+    /// `deletedMessageLengthLimit`; 0 means no limit.
+    pub deleted_message_length_limit: usize,
+}
+
+impl Default for ModerationOptions {
+    fn default() -> Self {
+        Self {
+            stack_style: TimeoutStackStyle::default(),
+            show_deletions: true,
+            deleted_message_length_limit: DELETED_MESSAGE_LENGTH_LIMIT,
+        }
+    }
+}
+
 /// `deletedMessageLengthLimit`'s default.
 pub const DELETED_MESSAGE_LENGTH_LIMIT: usize = 50;
 
@@ -244,7 +265,7 @@ impl Channel {
 
     /// `IrcMessageHandler::handleClearMessageMessage`: greys out the
     /// message and says what was deleted.
-    pub fn delete_message(&mut self, id: &str, show_deletion: bool) -> bool {
+    pub fn delete_message(&mut self, id: &str, options: &ModerationOptions) -> bool {
         let Some(msg) = self
             .messages
             .iter_mut()
@@ -254,8 +275,8 @@ impl Channel {
         };
         msg.disabled = true;
         msg.deleted = true;
-        if show_deletion {
-            let deletion = deletion_message(msg, DELETED_MESSAGE_LENGTH_LIMIT);
+        if options.show_deletions {
+            let deletion = deletion_message(msg, options.deleted_message_length_limit);
             self.push(deletion);
         }
         true
@@ -383,12 +404,12 @@ mod tests {
     fn deletions_say_what_was_deleted() {
         let mut c = Channel::new("x");
         c.push(chat("bob", "abc", &"a".repeat(60)));
-        assert!(c.delete_message("abc", true));
+        assert!(c.delete_message("abc", &ModerationOptions::default()));
         assert!(c.messages[0].deleted);
         assert_eq!(
             c.messages[1].text,
             format!("A message from BOB was deleted: {}…", "a".repeat(50))
         );
-        assert!(!c.delete_message("missing", true));
+        assert!(!c.delete_message("missing", &ModerationOptions::default()));
     }
 }

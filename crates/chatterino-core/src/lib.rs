@@ -57,6 +57,8 @@ pub struct Highlighter<'a> {
     pub ignores: &'a IgnoreSettings,
     /// The logged-in login, `None` when anonymous.
     pub login: Option<&'a str>,
+    /// How timeouts and deletions are shown.
+    pub moderation: moderation::ModerationOptions,
 }
 
 /// A message that triggered a highlight (`HighlightAlert`): what to play
@@ -247,6 +249,7 @@ impl Channel {
             controller: &none,
             ignores: &ignores,
             login: None,
+            moderation: moderation::ModerationOptions::default(),
         };
         self.apply_highlighted(event, &highlighter, &mut Vec::new())
     }
@@ -347,7 +350,7 @@ impl Channel {
                 ..
             } if *channel == self.name => {
                 // IrcMessageHandler::handleClearChatMessage
-                let style = moderation::TimeoutStackStyle::default();
+                let style = highlighter.moderation.stack_style;
                 let now = chrono::Local::now();
                 match target_login {
                     Some(user) => self.add_or_replace_timeout(
@@ -368,8 +371,7 @@ impl Channel {
                 target_message_id,
                 ..
             } if *channel == self.name => {
-                // hideDeletionActions is off by default.
-                self.delete_message(target_message_id, true);
+                self.delete_message(target_message_id, &highlighter.moderation);
             }
             _ => return false,
         }
@@ -434,6 +436,8 @@ pub struct ChatState {
     highlight_settings: HighlightSettings,
     highlights: HighlightController,
     ignores: IgnoreSettings,
+    /// How timeouts and deletions are shown (from the settings).
+    pub moderation: moderation::ModerationOptions,
 }
 
 impl Default for ChatState {
@@ -452,6 +456,7 @@ impl Default for ChatState {
             highlight_settings: HighlightSettings::default(),
             highlights: HighlightController::new(&HighlightSettings::default(), None),
             ignores: IgnoreSettings::default(),
+            moderation: moderation::ModerationOptions::default(),
         }
     }
 }
@@ -600,6 +605,7 @@ impl ChatState {
                     controller: &self.highlights,
                     ignores: &self.ignores,
                     login: self.login.as_deref(),
+                    moderation: self.moderation,
                 };
                 let mut mentions = Vec::new();
                 for channel in &mut self.channels {
@@ -654,6 +660,7 @@ impl ChatState {
             controller: &self.highlights,
             ignores: &self.ignores,
             login: self.login.as_deref(),
+            moderation: self.moderation,
         };
         let traits = MessageTraits {
             received_whisper: true,
