@@ -4,24 +4,23 @@
 //! cargo run -p chatterino-app
 //! ```
 //!
-//! Channel names given as arguments are opened as tabs. To chat, set
-//! `TWITCH_LOGIN` and `TWITCH_TOKEN` before starting; without them the app
-//! reads chat anonymously. `CHATTERINO_IRC_URL` points the app at another
-//! server, such as the offline fake from
-//! `cargo run -p chatterino-twitch --example fake_twitch`.
+//! Channel names given as arguments are opened as tabs. Log in from the
+//! account button in the top right; the token is kept in the OS keychain.
+//! `TWITCH_LOGIN`/`TWITCH_TOKEN`, if set, override the saved account.
+//! `CHATTERINO_IRC_URL` points the app at another server, such as the
+//! offline fake from `cargo run -p chatterino-twitch --example fake_twitch`.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod accounts;
 mod app;
 mod chat_view;
-
-use chatterino_twitch::{ClientConfig, Credentials, TwitchClient};
 
 fn main() -> eframe::Result {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "chatterino_twitch=warn".into()),
+                .unwrap_or_else(|_| "chatterino_twitch=warn,chatterino=warn".into()),
         )
         .init();
 
@@ -33,26 +32,7 @@ fn main() -> eframe::Result {
         .thread_name("chatterino-net")
         .build()
         .expect("failed to start the network runtime");
-    let _guard = runtime.enter();
-
-    let credentials = match (std::env::var("TWITCH_LOGIN"), std::env::var("TWITCH_TOKEN")) {
-        (Ok(login), Ok(token)) if !login.is_empty() && !token.is_empty() => {
-            Credentials::OAuth { login, token }
-        }
-        _ => Credentials::Anonymous,
-    };
-    let login = match &credentials {
-        Credentials::OAuth { login, .. } => Some(login.to_lowercase()),
-        Credentials::Anonymous => None,
-    };
-    let mut config = ClientConfig {
-        credentials,
-        ..ClientConfig::default()
-    };
-    if let Ok(url) = std::env::var("CHATTERINO_IRC_URL") {
-        config.url = url;
-    }
-    let (client, events) = TwitchClient::connect(config);
+    let handle = runtime.handle().clone();
     let extra_channels: Vec<String> = std::env::args().skip(1).collect();
 
     let options = eframe::NativeOptions {
@@ -66,23 +46,9 @@ fn main() -> eframe::Result {
         "Chatterino",
         options,
         Box::new(move |cc| {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let ctx = cc.egui_ctx.clone();
-            // Forward client events to the UI thread and wake it up.
-            tokio::spawn(async move {
-                let mut events = events;
-                while let Some(event) = events.recv().await {
-                    if tx.send(event).is_err() {
-                        break;
-                    }
-                    ctx.request_repaint();
-                }
-            });
             Ok(Box::new(app::ChatterinoApp::new(
                 cc,
-                client,
-                rx,
-                login,
+                handle,
                 &extra_channels,
             )))
         }),

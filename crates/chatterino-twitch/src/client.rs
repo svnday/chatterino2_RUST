@@ -193,7 +193,7 @@ impl TwitchClient {
 /// even if another dependency later enables a second provider. `ring` is used
 /// over `aws-lc-rs` because it builds on Windows without CMake or NASM.
 #[allow(deprecated)] // rustls marks ring as lacking post-quantum key exchange.
-fn install_crypto_provider() {
+pub(crate) fn install_crypto_provider() {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         // Losing a race with another installer is fine.
         let _ = rustls::crypto::ring::default_provider().install_default();
