@@ -9,6 +9,7 @@ pub mod ignores;
 pub mod layout;
 pub mod links;
 mod message;
+pub mod paths;
 pub mod send;
 pub mod words;
 

@@ -6,8 +6,10 @@ use std::time::Instant;
 use chatterino_core::layout::{
     Direction, Ids, Rect, ResizeHandle, Split, SplitId, SplitTree, Tab, Window, WindowLayout,
 };
+use chatterino_core::paths::Paths;
 use chatterino_core::send::{SendLimiter, SendRefused, prepare_message};
 use chatterino_core::{Channel, ChatState, MENTIONS_CHANNEL, Message, WHISPERS_CHANNEL};
+use chatterino_providers::cache::DiskCache;
 use chatterino_providers::twitch::HelixAuth;
 use chatterino_twitch::{
     ClientConfig, ClientEvent, Credentials, RoomState, TwitchClient, TwitchEvent,
@@ -145,7 +147,12 @@ impl ChatterinoApp {
         let http = chatterino_providers::http_client();
         let helix = chatterino_helix::Helix::new(http.clone());
         update_helix(&helix, account.as_ref());
-        let images = ImageStore::new(runtime.clone(), http.clone(), cc.egui_ctx.clone());
+        let images = ImageStore::new(
+            runtime.clone(),
+            http.clone(),
+            cc.egui_ctx.clone(),
+            disk_cache(&runtime),
+        );
         let mut emotes = EmoteLoader::new(runtime.clone(), http, cc.egui_ctx.clone());
         emotes.set_auth(account.as_ref().and_then(helix_auth));
         emotes.load_globals();
@@ -1174,29 +1181,23 @@ impl eframe::App for ChatterinoApp {
     }
 }
 
-/// Where our settings live: `Settings` in our own data folder, like
-/// Chatterino's `Paths::settingsDirectory`. Named apart from a real
-/// Chatterino install (`Chatterino2` on Windows, `chatterino` elsewhere)
-/// so the two never overwrite each other.
+/// Where our settings live: `Paths::settingsDirectory` under our own
+/// data folder (`Chatterino2-Rust`), named apart from a real Chatterino
+/// install so the two never overwrite each other.
 fn settings_dir() -> Option<PathBuf> {
+    Paths::new(None).ok().map(|p| p.settings)
+}
+
+/// The folder the first Rust builds kept the layout in, before
+/// `chatterino_core::paths`; read once so tabs carry over.
+fn old_settings_dir() -> Option<PathBuf> {
     eframe::storage_dir("Chatterino Rust").map(|d| d.join("Settings"))
 }
 
 /// A real Chatterino install's `window-layout.json`, to bring its tabs
-/// over on first run (`Paths::rootAppDataDirectory`). Only read, never
-/// written.
+/// over on first run. Only read, never written.
 fn chatterino_layout_path() -> Option<PathBuf> {
-    let root = if cfg!(windows) {
-        std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("Chatterino2"))
-    } else if cfg!(target_os = "macos") {
-        std::env::home_dir().map(|h| h.join("Library/Application Support/chatterino"))
-    } else {
-        std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::home_dir().map(|h| h.join(".local/share")))
-            .map(|p| p.join("chatterino"))
-    };
-    root.map(|r| r.join("Settings").join(WINDOW_LAYOUT_FILENAME))
+    Paths::cpp_root().map(|r| r.join("Settings").join(WINDOW_LAYOUT_FILENAME))
 }
 
 /// Our layout file; else, on first run, a Chatterino install's; else the
@@ -1213,6 +1214,10 @@ fn load_layout(path: Option<&PathBuf>, saved: &SavedTabs, ids: &mut Ids) -> Wind
         }
     };
     if let Some(layout) = path.and_then(&mut read) {
+        return layout;
+    }
+    let old = old_settings_dir().map(|d| d.join(WINDOW_LAYOUT_FILENAME));
+    if let Some(layout) = old.as_ref().and_then(&mut read) {
         return layout;
     }
     if let Some(layout) = chatterino_layout_path().as_ref().and_then(read) {
@@ -1350,6 +1355,28 @@ fn format_duration_exact(secs: u64) -> String {
         return format!("{hours}h");
     }
     format!("{}d", hours / 24)
+}
+
+/// The image cache under the app-data folder, reading the C++
+/// Chatterino's cache too. Old files are deleted a minute after start, as
+/// in `RunGui.cpp`.
+fn disk_cache(runtime: &Handle) -> DiskCache {
+    let dir = match Paths::new(None) {
+        Ok(paths) => paths.cache_directory(""),
+        Err(err) => {
+            tracing::warn!(%err, "no app data folder; caching in the temp folder");
+            std::env::temp_dir().join("chatterino-rust-cache")
+        }
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    let cpp = Paths::cpp_root().map(|root| root.join("Cache"));
+    let cache = DiskCache::new(dir, cpp);
+    let old = cache.clone();
+    runtime.spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        let _ = tokio::task::spawn_blocking(move || old.remove_old()).await;
+    });
+    cache
 }
 
 #[cfg(test)]
