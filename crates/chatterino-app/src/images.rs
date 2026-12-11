@@ -137,18 +137,29 @@ impl ImageStore {
         let ctx = self.ctx.clone();
         self.runtime.spawn(async move {
             let decoded = match fetch(&client, &url).await {
-                Ok(bytes) => tokio::task::spawn_blocking(move || decode(&bytes))
-                    .await
-                    .ok()
-                    .flatten(),
+                Ok(bytes) => {
+                    let len = bytes.len();
+                    let started = std::time::Instant::now();
+                    let decoded = tokio::task::spawn_blocking(move || decode(&bytes))
+                        .await
+                        .unwrap_or_else(|e| Err(e.to_string()));
+                    match decoded {
+                        Ok(d) => {
+                            let ms = started.elapsed().as_millis();
+                            tracing::debug!(%url, frames = d.frames.len(), ms, "image decoded");
+                            Some(d)
+                        }
+                        Err(err) => {
+                            tracing::warn!(%url, bytes = len, %err, "image could not be decoded");
+                            None
+                        }
+                    }
+                }
                 Err(err) => {
                     tracing::warn!(%url, %err, "image download failed");
                     None
                 }
             };
-            if decoded.is_none() {
-                tracing::warn!(%url, "image could not be loaded");
-            }
             let _ = done.send((url, decoded));
             ctx.request_repaint();
         });
@@ -162,32 +173,44 @@ async fn fetch(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, reqwest::
 }
 
 /// Decodes PNG, JPEG, GIF and WebP, keeping every frame of animations.
-fn decode(bytes: &[u8]) -> Option<Decoded> {
-    let format = image::guess_format(bytes).ok()?;
-    let frames = match format {
-        ImageFormat::Gif => {
-            let decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).ok()?;
-            decoder.into_frames().collect_frames().ok()?
-        }
-        ImageFormat::WebP => {
-            let decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)).ok()?;
-            if decoder.has_animation() {
-                decoder.into_frames().collect_frames().ok()?
-            } else {
-                vec![image::Frame::new(
-                    image::load_from_memory_with_format(bytes, format)
-                        .ok()?
-                        .into_rgba8(),
-                )]
-            }
-        }
-        _ => vec![image::Frame::new(
-            image::load_from_memory_with_format(bytes, format)
-                .ok()?
-                .into_rgba8(),
-        )],
+///
+/// An animation that breaks partway keeps the frames before the break, and
+/// one that can't be read as an animation at all falls back to its first
+/// frame, so a picky file still shows something.
+fn decode(bytes: &[u8]) -> Result<Decoded, String> {
+    let format = image::guess_format(bytes).map_err(|e| e.to_string())?;
+    let animated = match format {
+        ImageFormat::Gif => image::codecs::gif::GifDecoder::new(Cursor::new(bytes))
+            .map_err(|e| e.to_string())
+            .map(|d| collect_frames(d.into_frames())),
+        ImageFormat::WebP => image::codecs::webp::WebPDecoder::new(Cursor::new(bytes))
+            .map_err(|e| e.to_string())
+            .and_then(|d| {
+                if d.has_animation() {
+                    Ok(collect_frames(d.into_frames()))
+                } else {
+                    Err(String::new())
+                }
+            }),
+        _ => Err(String::new()),
     };
-    let first = frames.first()?;
+    let frames = match animated {
+        Ok((frames, None)) => frames,
+        Ok((frames, Some(err))) if !frames.is_empty() => {
+            tracing::debug!(%err, kept = frames.len(), "animation cut short");
+            frames
+        }
+        result => {
+            if let Some(err) = result.err().filter(|e| !e.is_empty()) {
+                tracing::debug!(%err, "animation unreadable; using still image");
+            }
+            let still = image::load_from_memory_with_format(bytes, format)
+                .map_err(|e| e.to_string())?
+                .into_rgba8();
+            vec![image::Frame::new(still)]
+        }
+    };
+    let first = frames.first().ok_or("no frames")?;
     let size = [first.buffer().width(), first.buffer().height()];
     let frames = frames
         .into_iter()
@@ -201,7 +224,19 @@ fn decode(bytes: &[u8]) -> Option<Decoded> {
             (pixels, delay)
         })
         .collect();
-    Some(Decoded { size, frames })
+    Ok(Decoded { size, frames })
+}
+
+/// Every frame up to the first error, and that error.
+fn collect_frames(frames: image::Frames<'_>) -> (Vec<image::Frame>, Option<String>) {
+    let mut out = Vec::new();
+    for frame in frames {
+        match frame {
+            Ok(frame) => out.push(frame),
+            Err(err) => return (out, Some(err.to_string())),
+        }
+    }
+    (out, None)
 }
 
 #[cfg(test)]
@@ -219,6 +254,27 @@ mod tests {
         let decoded = decode(&png).unwrap();
         assert_eq!(decoded.size, [4, 3]);
         assert_eq!(decoded.frames.len(), 1);
+    }
+
+    fn three_frame_gif() -> Vec<u8> {
+        let mut gif = Vec::new();
+        {
+            let mut encoder = GifEncoder::new(&mut gif);
+            for _ in 0..3 {
+                let frame = Frame::new(RgbaImage::from_pixel(8, 8, image::Rgba([9, 9, 9, 255])));
+                encoder.encode_frame(frame).unwrap();
+            }
+        }
+        gif
+    }
+
+    #[test]
+    fn keeps_frames_before_a_broken_one() {
+        let mut gif = three_frame_gif();
+        // Cut into the last frame's data.
+        gif.truncate(gif.len() - 6);
+        let decoded = decode(&gif).unwrap();
+        assert!((1..3).contains(&decoded.frames.len()));
     }
 
     #[test]
@@ -245,6 +301,6 @@ mod tests {
 
     #[test]
     fn rejects_garbage() {
-        assert!(decode(b"not an image").is_none());
+        assert!(decode(b"not an image").is_err());
     }
 }

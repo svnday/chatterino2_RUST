@@ -40,10 +40,14 @@ enum Item {
     Image {
         rect: Rect,
         layers: Vec<(String, Vec2)>,
-        tooltip: String,
+        tooltip: Tooltip,
         dim: bool,
     },
 }
+
+/// What hovering an emote or badge shows: for each entry, an image (URL)
+/// and text, like Chatterino's `TooltipWidget` entries.
+type Tooltip = Vec<(Option<String>, String)>;
 
 struct Layout {
     /// What it was laid out for; redone when this changes.
@@ -182,7 +186,7 @@ impl ChatView {
                                     }
                                 }
                                 if hover.is_some_and(|p| r.contains(p)) && !tip.is_empty() {
-                                    tooltip = Some(tip.clone());
+                                    tooltip = Some(tip);
                                 }
                             }
                         }
@@ -193,9 +197,13 @@ impl ChatView {
                         .ctx()
                         .request_repaint_after(std::time::Duration::from_millis(16));
                 }
-                if let Some(tip) = tooltip {
-                    response.on_hover_text_at_pointer(tip);
+                // Drawn directly rather than with egui's tooltips, which
+                // wait for the pointer and content to stop moving, and chat
+                // keeps scrolling.
+                if let (Some(tip), Some(pointer)) = (tooltip, hover) {
+                    show_tooltip(ctx.ui.ctx(), ctx.images, pointer, tip);
                 }
+                drop(response);
             });
     }
 }
@@ -397,10 +405,11 @@ impl LayoutCtx<'_> {
             let Some((url, size)) = self.image(&image.images) else {
                 continue;
             };
+            let large = image.images.best_for(3.0).map(|i| i.url.clone());
             let item = Item::Image {
                 rect: Rect::NOTHING,
                 layers: vec![(url, size)],
-                tooltip: badge_tooltip(&image.title, badge, msg),
+                tooltip: vec![(large, badge_tooltip(&image.title, badge, msg))],
                 dim,
             };
             lines.add(size, false, true, item);
@@ -418,7 +427,10 @@ impl LayoutCtx<'_> {
                 } => {
                     let mut drawn = Vec::new();
                     let mut size = Vec2::ZERO;
-                    let mut tooltip = emote.tooltip.clone();
+                    // The emote gets a large image and its full description;
+                    // zero-width layers a small image and their name.
+                    let large = emote.images.best_for(3.0).map(|i| i.url.clone());
+                    let mut tooltip = vec![(large, emote.tooltip.clone())];
                     if let Some((url, s)) = self.image(&emote.images) {
                         size = size.max(s);
                         drawn.push((url, s));
@@ -428,8 +440,8 @@ impl LayoutCtx<'_> {
                             size = size.max(s);
                             drawn.push((url, s));
                         }
-                        tooltip.push_str("\n\n");
-                        tooltip.push_str(&layer.tooltip);
+                        let small = layer.images.best_for(1.0).map(|i| i.url.clone());
+                        tooltip.push((small, layer.name.clone()));
                     }
                     if drawn.is_empty() {
                         self.text(lines, &emote.name, color, *trailing_space);
@@ -446,6 +458,34 @@ impl LayoutCtx<'_> {
             }
         }
     }
+}
+
+/// `TooltipWidget`: each entry's image at its own pixel size, with its text
+/// centered below.
+fn show_tooltip(ctx: &egui::Context, images: &mut ImageStore, pointer: Pos2, tooltip: &Tooltip) {
+    let ppp = ctx.pixels_per_point();
+    let time = ctx.input(|i| i.time);
+    egui::Area::new(egui::Id::unique("chat-tooltip"))
+        .order(egui::Order::Tooltip)
+        .interactable(false)
+        .fixed_pos(pointer + vec2(16.0, 16.0))
+        .constrain(true)
+        .show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.set_max_width(320.0);
+                for (url, text) in tooltip {
+                    ui.vertical_centered(|ui| {
+                        if let Some(img) = url.as_deref().and_then(|u| images.get(u)) {
+                            let size = vec2(img.size[0] as f32, img.size[1] as f32) / ppp;
+                            ui.image((img.frame_at(time), size));
+                        }
+                        for line in text.lines() {
+                            ui.label(line);
+                        }
+                    });
+                }
+            });
+        });
 }
 
 fn text_item(galley: Arc<Galley>) -> Item {
