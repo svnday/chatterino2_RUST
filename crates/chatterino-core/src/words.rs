@@ -9,6 +9,8 @@ use std::sync::Arc;
 use chatterino_providers::{Emote, EmoteMap};
 use chatterino_twitch::EmoteRange;
 
+use crate::links::Link;
+
 /// One piece of a message's text.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Word {
@@ -21,6 +23,9 @@ pub enum Word {
         /// Twitch emotes can touch the next word, e.g. `Kappa123`.
         trailing_space: bool,
     },
+    /// A link, with any punctuation around it in the same word
+    /// (`LinkElement` between two `TextElement`s).
+    Link(Link),
 }
 
 /// FrankerFaceZ, BetterTTV and 7TV emotes of one scope (a channel, or
@@ -109,12 +114,12 @@ pub fn split(
     words
 }
 
-/// `MessageBuilder::addTextOrEmote` without cheermotes and links (yet):
-/// a third-party emote if the word names one, else text. A zero-width
-/// emote right after another emote is layered on top of it.
+/// `MessageBuilder::addTextOrEmote` without cheermotes (yet): a
+/// third-party emote if the word names one, else a link, else text. A
+/// zero-width emote right after another emote is layered on top of it.
 fn add_text_or_emote(words: &mut Vec<Word>, word: &str, channel: &EmoteSets, global: &EmoteSets) {
     let Some(emote) = find_emote(word, channel, global) else {
-        words.push(Word::Text(word.to_owned()));
+        words.push(text_or_link(word));
         return;
     };
     if emote.zero_width
@@ -128,6 +133,14 @@ fn add_text_or_emote(words: &mut Vec<Word>, word: &str, channel: &EmoteSets, glo
         layers: Vec::new(),
         trailing_space: true,
     });
+}
+
+/// A link if the word has one, else text.
+pub fn text_or_link(word: &str) -> Word {
+    match Link::from_word(word) {
+        Some(link) => Word::Link(link),
+        None => Word::Text(word.to_owned()),
+    }
 }
 
 #[cfg(test)]
@@ -175,6 +188,7 @@ mod tests {
                     }
                     s + ">"
                 }
+                Word::Link(l) => format!("[{}|{}|{}]", l.prefix, l.url, l.suffix),
             })
             .collect()
     }
@@ -231,5 +245,29 @@ mod tests {
         assert_eq!(d[2], "hi");
         // A zero-width emote with nothing to sit on stands alone.
         assert_eq!(d[3], "<RainTime:SevenTv>");
+    }
+
+    #[test]
+    fn finds_links_after_emotes() {
+        let none = EmoteSets::default();
+        let channel = EmoteSets {
+            bttv: sets(Provider::Bttv, &[("chatterino.com", false)]),
+            ..EmoteSets::default()
+        };
+        let words = split(
+            "see (forsen.tv/x), chatterino.com nope.",
+            &[],
+            &channel,
+            &none,
+        );
+        assert_eq!(
+            describe(&words),
+            [
+                "see",
+                "[(|http://forsen.tv/x|),]",
+                "<chatterino.com:Bttv>",
+                "nope."
+            ]
+        );
     }
 }

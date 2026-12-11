@@ -35,7 +35,8 @@ const USERS: [(&str, &str, &str); 6] = [
     ("Chatter", "#DAA520", ""),
 ];
 
-const LINES: [&str; 10] = [
+const LINES: [&str; 11] = [
+    "links: (chatterino.com/Download), and https://www.twitch.tv/forsen",
     "hello chat",
     "this is the Rust rebuild of Chatterino",
     "\u{1}ACTION waves\u{1}",
