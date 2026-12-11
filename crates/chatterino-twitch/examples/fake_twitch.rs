@@ -162,6 +162,10 @@ async fn play(channel: String, nick: String, out: tokio::sync::mpsc::UnboundedSe
             9 => send(format!(
                 "@ban-duration=600 :tmi.twitch.tv CLEARCHAT #{channel} :lurker42"
             )),
+            10 => send(format!(
+                "@login=x;target-msg-id=m{} :tmi.twitch.tv CLEARMSG #{channel} :deleted text",
+                i - 2
+            )),
             11 => send(format!(
                 "@msg-id=slow_on :tmi.twitch.tv NOTICE #{channel} :This room is now in slow mode."
             )),
