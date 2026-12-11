@@ -17,8 +17,8 @@ mod app;
 mod chat_view;
 mod emotes;
 mod images;
-mod twitch_services;
 mod settings_dialog;
+mod twitch_services;
 
 fn main() -> eframe::Result {
     tracing_subscriber::fmt()

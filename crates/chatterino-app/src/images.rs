@@ -5,15 +5,34 @@
 //! (including every frame of animated GIF and WebP images), and kept as
 //! textures. Animated images pick their frame from the clock, so every copy
 //! of an emote animates in step, as in Chatterino.
+//!
+//! Downloads go through the disk cache (`NetworkRequest::cache()`), so an
+//! image is fetched from the network once and read from disk afterwards.
+//! Decoding runs on a pool the size of the CPU count, like the
+//! `QtConcurrent` pool Chatterino decodes on, so images finish one after
+//! another instead of all at once at the end. Images not drawn for ten
+//! minutes give back their memory (`ImageExpirationPool`).
 
 use std::collections::HashMap;
 use std::io::Cursor;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use chatterino_providers::cache::{DiskCache, Source};
 
 use eframe::egui::{self, ColorImage, TextureHandle, TextureId, TextureOptions};
 use image::{AnimationDecoder, ImageFormat};
 use tokio::runtime::Handle;
+use tokio::sync::Semaphore;
+
+/// `Image::maxBytesRam`: images whose frames take more memory than this
+/// are not shown.
+const MAX_BYTES_RAM: usize = 20 * 1024 * 1024;
+/// `IMAGE_POOL_CLEANUP_INTERVAL`.
+const CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
+/// `IMAGE_POOL_IMAGE_LIFETIME`.
+const IMAGE_LIFETIME: Duration = Duration::from_secs(10 * 60);
 
 /// `readFrames`: like Chrome and Firefox, frames of 10 ms or less are shown
 /// for 100 ms, and no frame is shorter than 20 ms.
@@ -58,7 +77,8 @@ impl LoadedImage {
 
 enum Entry {
     Loading,
-    Ready(LoadedImage),
+    /// The image and when it was last drawn.
+    Ready(LoadedImage, Instant),
     Failed,
 }
 
@@ -75,6 +95,10 @@ struct Decoded {
 pub struct ImageStore {
     runtime: Handle,
     client: reqwest::Client,
+    cache: Arc<DiskCache>,
+    /// Limits how many images decode at once.
+    decoders: Arc<Semaphore>,
+    last_cleanup: Instant,
     ctx: egui::Context,
     entries: HashMap<String, Entry>,
     done_tx: Sender<Done>,
@@ -85,11 +109,20 @@ pub struct ImageStore {
 }
 
 impl ImageStore {
-    pub fn new(runtime: Handle, client: reqwest::Client, ctx: egui::Context) -> Self {
+    pub fn new(
+        runtime: Handle,
+        client: reqwest::Client,
+        ctx: egui::Context,
+        cache: DiskCache,
+    ) -> Self {
         let (done_tx, done_rx) = channel();
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
         Self {
             runtime,
             client,
+            cache: Arc::new(cache),
+            decoders: Arc::new(Semaphore::new(threads)),
+            last_cleanup: Instant::now(),
             ctx,
             entries: HashMap::new(),
             done_tx,
@@ -105,14 +138,36 @@ impl ImageStore {
             self.entries.insert(url.to_owned(), Entry::Loading);
             self.start(url.to_owned());
         }
-        match self.entries.get(url) {
-            Some(Entry::Ready(image)) => Some(image),
+        match self.entries.get_mut(url) {
+            Some(Entry::Ready(image, used)) => {
+                *used = Instant::now();
+                Some(image)
+            }
             _ => None,
+        }
+    }
+
+    /// `ImageExpirationPool::freeOld`: forgets images that haven't been
+    /// drawn for [`IMAGE_LIFETIME`]; they load again (from disk) if needed.
+    fn free_old(&mut self, now: Instant) {
+        let before = self.entries.len();
+        self.entries.retain(|_, entry| match entry {
+            Entry::Ready(_, used) => now.duration_since(*used) <= IMAGE_LIFETIME,
+            _ => true,
+        });
+        let freed = before - self.entries.len();
+        if freed > 0 {
+            tracing::debug!(freed, "freed images not drawn for 10 minutes");
         }
     }
 
     /// Uploads images that finished decoding. Call once per frame.
     pub fn poll(&mut self) {
+        let now = Instant::now();
+        if now.duration_since(self.last_cleanup) >= CLEANUP_INTERVAL {
+            self.last_cleanup = now;
+            self.free_old(now);
+        }
         while let Ok((url, decoded, complete)) = self.done_rx.try_recv() {
             // A first-frame preview never replaces a finished image.
             if !complete && !matches!(self.entries.get(&url), Some(Entry::Loading)) {
@@ -134,11 +189,14 @@ impl ImageStore {
                         })
                         .collect();
                     let total = frames.iter().map(|(_, d)| *d).sum();
-                    Entry::Ready(LoadedImage {
-                        size: decoded.size,
-                        frames,
-                        total,
-                    })
+                    Entry::Ready(
+                        LoadedImage {
+                            size: decoded.size,
+                            frames,
+                            total,
+                        },
+                        Instant::now(),
+                    )
                 }
                 None => Entry::Failed,
             };
@@ -149,15 +207,20 @@ impl ImageStore {
 
     fn start(&self, url: String) {
         let client = self.client.clone();
+        let cache = self.cache.clone();
+        let decoders = self.decoders.clone();
         let done = self.done_tx.clone();
         let ctx = self.ctx.clone();
         self.runtime.spawn(async move {
-            let started = std::time::Instant::now();
-            let decoded = match fetch(&client, &url).await {
-                Ok(bytes) => {
+            let started = Instant::now();
+            let decoded = match cache.get(&client, &url).await {
+                Ok((bytes, source)) => {
                     let len = bytes.len();
                     let download_ms = started.elapsed().as_millis();
-                    let started = std::time::Instant::now();
+                    let from_disk = source == Source::Disk;
+                    let _permit = decoders.acquire_owned().await;
+                    let queued_ms = started.elapsed().as_millis() - download_ms;
+                    let started = Instant::now();
                     let preview_url = url.clone();
                     let preview_done = done.clone();
                     let preview_ctx = ctx.clone();
@@ -175,7 +238,10 @@ impl ImageStore {
                         Ok(d) => {
                             let ms = started.elapsed().as_millis();
                             let frames = d.frames.len();
-                            tracing::debug!(%url, bytes = len, download_ms, decode_ms = ms, frames, "image loaded");
+                            tracing::debug!(
+                                %url, bytes = len, from_disk, download_ms, queued_ms,
+                                decode_ms = ms, frames, "image loaded"
+                            );
                             Some(d)
                         }
                         Err(err) => {
@@ -193,12 +259,6 @@ impl ImageStore {
             ctx.request_repaint();
         });
     }
-}
-
-async fn fetch(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, reqwest::Error> {
-    let url = chatterino_providers::resolve_url(url);
-    let response = client.get(url).send().await?.error_for_status()?;
-    Ok(response.bytes().await?.to_vec())
 }
 
 /// Decodes PNG, JPEG, GIF and WebP, keeping every frame of animations.
@@ -225,6 +285,7 @@ fn decode(bytes: &[u8], preview: &mut dyn FnMut(Decoded)) -> Result<Decoded, Str
     };
     let frames = match animated {
         Ok((frames, None)) => frames,
+        Ok((_, Some(err))) if err == TOO_LARGE => return Err(err),
         Ok((frames, Some(err))) if !frames.is_empty() => {
             tracing::debug!(%err, kept = frames.len(), "animation cut short");
             frames
@@ -236,6 +297,9 @@ fn decode(bytes: &[u8], preview: &mut dyn FnMut(Decoded)) -> Result<Decoded, Str
             let still = image::load_from_memory_with_format(bytes, format)
                 .map_err(|e| e.to_string())?
                 .into_rgba8();
+            if still.as_raw().len() > MAX_BYTES_RAM {
+                return Err(TOO_LARGE.into());
+            }
             vec![image::Frame::new(still)]
         }
     };
@@ -264,16 +328,24 @@ fn to_decoded(frames: Vec<image::Frame>) -> Decoded {
     Decoded { size, frames }
 }
 
+const TOO_LARGE: &str = "image too large in RAM";
+
 /// Every frame up to the first error, and that error. The first frame also
-/// goes to `preview` as soon as it's decoded.
+/// goes to `preview` as soon as it's decoded. An animation whose frames
+/// add up to more than [`MAX_BYTES_RAM`] is an error with no frames.
 fn collect_frames(
     frames: image::Frames<'_>,
     preview: &mut dyn FnMut(Decoded),
 ) -> (Vec<image::Frame>, Option<String>) {
     let mut out = Vec::new();
+    let mut bytes = 0;
     for frame in frames {
         match frame {
             Ok(frame) => {
+                bytes += frame.buffer().as_raw().len();
+                if bytes > MAX_BYTES_RAM {
+                    return (Vec::new(), Some(TOO_LARGE.into()));
+                }
                 if out.is_empty() {
                     preview(to_decoded(vec![frame.clone()]));
                 }
@@ -354,6 +426,21 @@ mod tests {
         assert_eq!(ms(10), Duration::from_millis(100));
         assert_eq!(ms(15), Duration::from_millis(20));
         assert_eq!(ms(40), Duration::from_millis(40));
+    }
+
+    #[test]
+    fn rejects_images_too_large_for_ram() {
+        // 30 frames of 512x512 RGBA = 30 MiB, over the 20 MiB limit.
+        let mut gif = Vec::new();
+        {
+            let mut encoder = GifEncoder::new(&mut gif);
+            for _ in 0..30 {
+                encoder
+                    .encode_frame(Frame::new(RgbaImage::new(512, 512)))
+                    .unwrap();
+            }
+        }
+        assert_eq!(decode(&gif, &mut |_| {}).err().as_deref(), Some(TOO_LARGE));
     }
 
     #[test]

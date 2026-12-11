@@ -17,6 +17,7 @@ use chatterino_helix::{ChannelInfo, Helix, Stream};
 use chatterino_liveupdates::{BttvLiveUpdates, SeventvEventApi, bttv, seventv};
 use chatterino_providers::seventv as seventv_emotes;
 use chatterino_providers::{EmoteMap, bttv as bttv_emotes};
+use chatterino_settings::{Settings, keys};
 use chatterino_twitch::{ClientEvent, TwitchEvent};
 use chrono::{Local, Utc};
 use eframe::egui;
@@ -29,13 +30,25 @@ const IMMEDIATE_REQUEST_INTERVAL: Duration = Duration::from_secs(1);
 /// `BATCH_SIZE`.
 const BATCH_SIZE: usize = 100;
 
-/// `/misc/twitch/messageHistoryUrl` (empty: the default API) and
-/// `twitchMessageHistoryLimit`. Become real settings with the settings store.
-const MESSAGE_HISTORY_URL: Option<&str> = None;
-const MESSAGE_HISTORY_LIMIT: usize = recent_messages::DEFAULT_LIMIT;
-/// `enableBTTVLiveUpdates` and `enableSevenTVEventAPI`, both on by default.
-const ENABLE_BTTV_LIVE_UPDATES: bool = true;
-const ENABLE_SEVENTV_EVENT_API: bool = true;
+/// `messageHistoryUrl` (empty: the default API), `twitchMessageHistoryLimit`
+/// and `loadTwitchMessageHistoryOnConnect`.
+struct HistorySettings {
+    url: Option<String>,
+    limit: usize,
+    load: bool,
+}
+
+impl HistorySettings {
+    fn from(settings: &Settings) -> Self {
+        let url = settings.get(&keys::MESSAGE_HISTORY_URL);
+        Self {
+            url: (!url.trim().is_empty()).then_some(url),
+            limit: usize::try_from(settings.get(&keys::TWITCH_MESSAGE_HISTORY_LIMIT))
+                .unwrap_or(recent_messages::DEFAULT_LIMIT),
+            load: settings.get(&keys::LOAD_TWITCH_MESSAGE_HISTORY_ON_CONNECT),
+        }
+    }
+}
 
 enum Update {
     Streams {
@@ -87,15 +100,21 @@ pub struct TwitchServices {
 }
 
 impl TwitchServices {
-    pub fn new(runtime: Handle, http: reqwest::Client, helix: Helix, ctx: egui::Context) -> Self {
+    pub fn new(
+        runtime: Handle,
+        http: reqwest::Client,
+        helix: Helix,
+        ctx: egui::Context,
+        settings: &Settings,
+    ) -> Self {
         let (tx, rx) = channel();
         let _guard = runtime.enter();
-        let bttv = ENABLE_BTTV_LIVE_UPDATES.then(|| {
+        let bttv = settings.get(&keys::ENABLE_BTTV_LIVE_UPDATES).then(|| {
             let (bttv, events) = BttvLiveUpdates::start(&liveupdates_url(bttv::URL));
             forward(&runtime, events, tx.clone(), ctx.clone(), Update::Bttv);
             bttv
         });
-        let seventv = ENABLE_SEVENTV_EVENT_API.then(|| {
+        let seventv = settings.get(&keys::ENABLE_SEVEN_TV_EVENT_API).then(|| {
             let (api, events) = SeventvEventApi::start(&liveupdates_url(seventv::URL));
             forward(&runtime, events, tx.clone(), ctx.clone(), Update::Seventv);
             api
@@ -124,7 +143,8 @@ impl TwitchServices {
     }
 
     /// Call with every client event before it is applied to `state`.
-    pub fn on_event(&mut self, event: &ClientEvent, state: &mut ChatState) {
+    pub fn on_event(&mut self, event: &ClientEvent, state: &mut ChatState, settings: &Settings) {
+        let history = HistorySettings::from(settings);
         match event {
             // TwitchChannel::setRoomId -> roomIdChanged
             ClientEvent::Event(TwitchEvent::RoomState(room)) => {
@@ -137,11 +157,13 @@ impl TwitchServices {
                 if channel.room_state.room_id.as_deref() == Some(room_id) {
                     return;
                 }
-                if let Some(req) = channel.recent_messages_request(
-                    MESSAGE_HISTORY_URL,
-                    MESSAGE_HISTORY_LIMIT,
-                    Utc::now(),
-                ) {
+                if history.load
+                    && let Some(req) = channel.recent_messages_request(
+                        history.url.as_deref(),
+                        history.limit,
+                        Utc::now(),
+                    )
+                {
                     self.load_history(&room.channel, req);
                 }
                 self.room_id_changed(&room.channel, room_id);
@@ -155,9 +177,12 @@ impl TwitchServices {
             // The channels are joined again: fill the gap.
             ClientEvent::Connected { .. } => {
                 for channel in &mut state.channels {
+                    if !history.load {
+                        break;
+                    }
                     if let Some(req) = channel.reconnect_messages_request(
-                        MESSAGE_HISTORY_URL,
-                        MESSAGE_HISTORY_LIMIT,
+                        history.url.as_deref(),
+                        history.limit,
                         Utc::now(),
                     ) {
                         let name = channel.name.clone();

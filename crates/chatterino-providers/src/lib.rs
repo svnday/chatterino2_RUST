@@ -5,6 +5,7 @@
 //! URLs and sizes; downloading and drawing the images is the app's job.
 
 pub mod bttv;
+pub mod cache;
 pub mod ffz;
 pub mod seventv;
 pub mod twitch;
