@@ -700,6 +700,278 @@ impl HighlightSettings {
     }
 }
 
+impl HighlightSettings {
+    /// `/highlighting/highlights2` key.
+    pub const HIGHLIGHTS_PATH: &'static str = "/highlighting/highlights2";
+    /// `/highlighting/blacklist` key.
+    pub const BLACKLIST_PATH: &'static str = "/highlighting/blacklist";
+
+    /// Builds the settings from the two `settings.json` values. A missing
+    /// highlight list means a fresh install: the built-in defaults.
+    pub fn from_values(highlights: Option<&Value>, blacklist: Option<&Value>) -> Self {
+        let mut v = Map::new();
+        if let Some(h) = highlights {
+            v.insert("highlights2".into(), h.clone());
+        }
+        if let Some(b) = blacklist {
+            v.insert("blacklist".into(), b.clone());
+        }
+        serde_json::from_value(Value::Object(v)).unwrap_or_default()
+    }
+
+    /// The `/highlighting/highlights2` value.
+    pub fn highlights_value(&self) -> Value {
+        Value::Array(self.highlights.iter().map(Highlight::to_json).collect())
+    }
+
+    /// The `/highlighting/blacklist` value.
+    pub fn blacklist_value(&self) -> Value {
+        Value::Array(
+            self.blacklist
+                .iter()
+                .map(|b| serde_json::json!({ "pattern": b.pattern, "regex": b.regex }))
+                .collect(),
+        )
+    }
+}
+
+/// `Settings::migrateHighlights` (settings version 0 to 1): builds the
+/// highlight list from the pre-2.6 settings. `get` reads a `settings.json`
+/// path. Only settings the user had set are carried over; others keep the
+/// new defaults.
+pub fn migrate_legacy(get: &dyn Fn(&str) -> Option<Value>) -> Vec<Highlight> {
+    let bool_at = |p: &str| get(p).and_then(|v| v.as_bool());
+    let str_at = |p: &str| get(p).and_then(|v| v.as_str().map(str::to_owned));
+    let color_at = |p: &str| {
+        str_at(p).map(|c| match Rgba::parse(&c) {
+            Some(c) => Background::Color(c),
+            None => Background::None,
+        })
+    };
+    // migrateSound
+    let sound = |enable: &str, url: &str| {
+        bool_at(enable).map(|on| {
+            if !on {
+                String::new()
+            } else {
+                match str_at(url).filter(|u| !u.is_empty()) {
+                    Some(u) => u,
+                    None => "001-ping2".to_owned(),
+                }
+            }
+        })
+    };
+    struct Legacy<'a> {
+        enabled: Option<&'a str>,
+        mentions: Option<&'a str>,
+        alert: Option<&'a str>,
+        sound: Option<(&'a str, &'a str)>,
+        color: Option<&'a str>,
+    }
+    let builtin = |kind: Kind, l: Legacy<'_>| {
+        let mut h = Highlight::builtin(kind);
+        h.enabled = l.enabled.and_then(bool_at);
+        h.outcome.show_in_mentions = l.mentions.and_then(bool_at);
+        h.outcome.alert = l.alert.and_then(bool_at);
+        h.outcome.sound = l.sound.and_then(|(e, u)| sound(e, u));
+        h.outcome.background_color = l.color.and_then(color_at);
+        h
+    };
+    // The legacy HighlightPhrase / HighlightBadge lists.
+    let legacy_list = |path: &str, make: &dyn Fn(&Map<String, Value>) -> Kind| -> Vec<Highlight> {
+        let Some(Value::Array(items)) = get(path) else {
+            return Vec::new();
+        };
+        items
+            .iter()
+            .filter_map(Value::as_object)
+            .map(|o| {
+                let b = |k: &str| o.get(k).and_then(Value::as_bool).unwrap_or(false);
+                let mut h = Highlight::user_defined(make(o));
+                h.outcome.show_in_mentions = Some(b("showInMentions"));
+                h.outcome.alert = Some(b("alert"));
+                let url = o
+                    .get("soundUrl")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                h.outcome.sound = Some(if !b("sound") {
+                    String::new()
+                } else if url.is_empty() {
+                    "001-ping2".to_owned()
+                } else {
+                    url.to_owned()
+                });
+                // An invalid color fell back to the default highlight color.
+                let color = o
+                    .get("color")
+                    .and_then(Value::as_str)
+                    .and_then(Rgba::parse)
+                    .unwrap_or(MENTION_RED);
+                h.outcome.background_color = Some(Background::Color(color));
+                h
+            })
+            .collect()
+    };
+    let text = |o: &Map<String, Value>, k: &str| {
+        o.get(k)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let flag = |o: &Map<String, Value>, k: &str| o.get(k).and_then(Value::as_bool).unwrap_or(false);
+
+    let mut out = vec![
+        builtin(
+            Kind::FirstMessage,
+            Legacy {
+                enabled: Some("/highlighting/firstMessageHighlight/highlighted"),
+                mentions: None,
+                alert: None,
+                sound: None,
+                color: Some("/highlighting/firstMessageHighlightColor"),
+            },
+        ),
+        builtin(
+            Kind::WatchStreak,
+            Legacy {
+                enabled: Some("/highlighting/watchStreak/enabled"),
+                mentions: None,
+                alert: None,
+                sound: None,
+                color: Some("/highlighting/watchStreak/color"),
+            },
+        ),
+        builtin(
+            Kind::Subscriptions,
+            Legacy {
+                enabled: Some("/highlighting/subHighlight/subsHighlighted"),
+                mentions: None,
+                alert: Some("/highlighting/subHighlight/enableTaskbarFlashing"),
+                sound: Some((
+                    "/highlighting/subHighlight/enableSound",
+                    "/highlighting/subHighlightSoundUrl",
+                )),
+                color: Some("/highlighting/subHighlightColor"),
+            },
+        ),
+        builtin(
+            Kind::Whispers,
+            Legacy {
+                enabled: Some("/highlighting/whisperHighlight/whispersHighlighted"),
+                mentions: None,
+                alert: Some("/highlighting/whisperHighlight/enableTaskbarFlashing"),
+                sound: Some((
+                    "/highlighting/whisperHighlight/enableSound",
+                    "/highlighting/whisperHighlightSoundUrl",
+                )),
+                color: Some("/highlighting/whisperHighlightColor"),
+            },
+        ),
+        builtin(
+            Kind::YourUsername,
+            Legacy {
+                enabled: Some("/highlighting/selfHighlight/nameIsHighlightKeyword"),
+                mentions: Some("/highlighting/selfHighlight/showSelfHighlightInMentions"),
+                alert: Some("/highlighting/selfHighlight/enableTaskbarFlashing"),
+                sound: Some((
+                    "/highlighting/selfHighlight/enableSound",
+                    "/highlighting/selfHighlightSoundUrl",
+                )),
+                color: Some("/highlighting/selfHighlightColor"),
+            },
+        ),
+    ];
+    out.extend(legacy_list("/highlighting/highlights", &|o| {
+        Kind::Message {
+            pattern: text(o, "pattern"),
+            regex: Some(flag(o, "regex")),
+            case_sensitive: Some(flag(o, "case")),
+        }
+    }));
+    out.push(builtin(
+        Kind::YourMessages,
+        Legacy {
+            enabled: Some("/highlighting/selfMessageHighlight/enabled"),
+            mentions: Some("/highlighting/selfMessageHighlight/showInMentions"),
+            alert: None,
+            sound: None,
+            color: Some("/highlighting/selfMessageHighlight/color"),
+        },
+    ));
+    out.extend(legacy_list("/highlighting/users", &|o| Kind::User {
+        username: text(o, "pattern"),
+    }));
+    out.push(builtin(
+        Kind::SubscribedThread,
+        Legacy {
+            enabled: Some("/highlighting/thread/nameIsHighlightKeyword"),
+            mentions: Some("/highlighting/thread/showSelfHighlightInMentions"),
+            alert: Some("/highlighting/thread/enableTaskbarFlashing"),
+            sound: Some((
+                "/highlighting/thread/enableSound",
+                "/highlighting/threadHighlightSoundUrl",
+            )),
+            color: Some("/highlighting/threadHighlightColor"),
+        },
+    ));
+    out.extend(legacy_list("/highlighting/badges", &|o| Kind::Badge {
+        badge_name: text(o, "name"),
+    }));
+    let mut announcements = builtin(
+        Kind::Announcements {
+            override_colored_announcements: bool_at(
+                "/highlighting/announcement/coloredAnnouncement/enabled",
+            )
+            .map(|colored| !colored),
+        },
+        Legacy {
+            enabled: Some("/highlighting/announcement/enabled"),
+            mentions: None,
+            alert: None,
+            sound: None,
+            color: Some("/highlighting/announcement/color"),
+        },
+    );
+    announcements.id = "announcements".to_owned();
+    out.push(announcements);
+    out.push(builtin(
+        Kind::ChannelPoints,
+        Legacy {
+            enabled: Some("/highlighting/redeemedHighlight/highlighted"),
+            mentions: None,
+            alert: None,
+            sound: None,
+            color: Some("/highlighting/redeemedHighlightColor"),
+        },
+    ));
+    out.push(builtin(
+        Kind::AutomodCaught,
+        Legacy {
+            enabled: Some("/highlighting/automod/enabled"),
+            mentions: Some("/highlighting/automod/showInMentions"),
+            alert: Some("/highlighting/automod/enableTaskbarFlashing"),
+            sound: Some((
+                "/highlighting/automod/enableSound",
+                "/highlighting/automod/soundUrl",
+            )),
+            color: Some("/highlighting/automod/color"),
+        },
+    ));
+    // Low trust users used the AutoMod highlight's switch and color.
+    out.push(builtin(
+        Kind::LowTrustUser,
+        Legacy {
+            enabled: Some("/highlighting/automod/enabled"),
+            mentions: None,
+            alert: None,
+            sound: None,
+            color: Some("/highlighting/automod/color"),
+        },
+    ));
+    out.push(Highlight::builtin(Kind::UncategorizedNotification));
+    out
+}
+
 impl Serialize for HighlightSettings {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let highlights: Vec<Value> = self.highlights.iter().map(Highlight::to_json).collect();
@@ -1215,6 +1487,93 @@ mod tests {
         );
         let again: HighlightSettings = serde_json::from_value(back).unwrap();
         assert_eq!(again, s);
+    }
+
+    #[test]
+    fn migrates_pre_2_6_settings() {
+        let old = serde_json::json!({
+            "highlighting": {
+                "selfHighlight": {"nameIsHighlightKeyword": false, "enableSound": true},
+                "selfHighlightColor": "#ff112233",
+                "whisperHighlight": {"enableSound": false},
+                "highlights": [{"pattern": "pog", "regex": true, "case": false,
+                    "alert": true, "sound": true, "soundUrl": "", "color": "bad"}],
+                "users": [{"pattern": "forsen", "sound": false}],
+                "badges": [{"name": "vip", "displayName": "VIP"}],
+                "announcement": {"coloredAnnouncement": {"enabled": false}}
+            }
+        });
+        let get = |path: &str| old.pointer(path).cloned();
+        let list = migrate_legacy(&get);
+        let ids: Vec<_> = list
+            .iter()
+            .map(|h| h.kind.info().builtin_id.unwrap_or("user"))
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "firstmessage",
+                "watchstreak",
+                "subscriptions",
+                "whispers",
+                "yourusername",
+                "user",
+                "yourmessages",
+                "user",
+                "subscribedthread",
+                "user",
+                "announcements",
+                "channelpoints",
+                "automodcaught",
+                "lowtrustuser",
+                "uncategorizednotification"
+            ]
+        );
+        let me = &list[4];
+        assert_eq!(me.enabled, Some(false));
+        assert_eq!(me.outcome.sound.as_deref(), Some("001-ping2"));
+        assert_eq!(
+            me.background_color(),
+            Some(Rgba::new(0x11, 0x22, 0x33, 0xff))
+        );
+        assert_eq!(list[3].sound(), None, "whisper sound turned off");
+        assert_eq!(
+            list[0].outcome,
+            Outcome::default(),
+            "untouched settings stay default"
+        );
+        let phrase = &list[5];
+        assert_eq!(
+            phrase.kind,
+            Kind::Message {
+                pattern: "pog".into(),
+                regex: Some(true),
+                case_sensitive: Some(false)
+            }
+        );
+        assert_eq!(phrase.background_color(), Some(MENTION_RED));
+        assert_eq!(list[7].sound(), None);
+        assert_eq!(
+            list[9].kind,
+            Kind::Badge {
+                badge_name: "vip".into()
+            }
+        );
+        assert_eq!(
+            list[10].kind,
+            Kind::Announcements {
+                override_colored_announcements: Some(true)
+            }
+        );
+    }
+
+    #[test]
+    fn missing_list_means_defaults() {
+        let s = HighlightSettings::from_values(None, None);
+        assert_eq!(s, HighlightSettings::default());
+        let empty = serde_json::json!([]);
+        let s = HighlightSettings::from_values(Some(&empty), None);
+        assert_eq!(s.highlights.len(), 12, "missing built-ins come back");
     }
 
     #[test]
