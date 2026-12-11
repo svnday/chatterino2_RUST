@@ -15,9 +15,11 @@
 //! # }
 //! ```
 
+pub mod auth;
 mod client;
 pub mod events;
 
+pub use auth::{AuthError, TokenInfo, validate_token};
 pub use chatterino_irc as irc;
 pub use client::{
     ClientConfig, ClientError, ClientEvent, Credentials, TWITCH_IRC_URL, TwitchClient,

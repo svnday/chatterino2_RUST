@@ -223,3 +223,15 @@ async fn tls_connect_does_not_panic() {
         other => panic!("unexpected {other:?}"),
     }
 }
+
+#[test]
+fn parses_validate_response() {
+    // Shape documented at https://dev.twitch.tv/docs/authentication/validate-tokens/
+    let info: chatterino_twitch::TokenInfo = serde_json::from_str(
+        r#"{"client_id":"wbmytr93xzw8zbg0p1izqyzzc5mbiz","login":"twitchdev","scopes":["channel:read:subscriptions","chat:read","chat:edit"],"user_id":"141981764","expires_in":5520838}"#,
+    )
+    .unwrap();
+    assert_eq!(info.login, "twitchdev");
+    assert!(info.can_chat());
+    assert_eq!(info.expires_in, Some(5_520_838));
+}
