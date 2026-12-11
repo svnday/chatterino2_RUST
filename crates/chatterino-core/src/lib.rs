@@ -5,6 +5,7 @@
 
 pub mod color;
 pub mod highlights;
+pub mod ignores;
 pub mod layout;
 mod message;
 pub mod send;
@@ -17,6 +18,7 @@ use chatterino_twitch::{ChatMessage, ClientEvent, RoomState, TwitchEvent};
 use highlights::{
     AnnouncementColor, CheckParams, HighlightController, HighlightSettings, MessageTraits, Sound,
 };
+use ignores::{IgnoreParams, IgnoreSettings};
 
 pub use message::{Message, MessageKind, Rgb};
 pub use words::{EmoteSets, Word};
@@ -33,10 +35,12 @@ pub const WHISPERS_CHANNEL: &str = "/whispers";
 /// `MessageBuilder.cpp`).
 const SUB_MESSAGE_TYPES: [&str; 4] = ["sub", "subgift", "resub", "submysterygift"];
 
-/// What highlights need to know about who is logged in.
+/// What new messages are checked against: highlights, ignores and who
+/// is logged in.
 #[derive(Debug, Clone, Copy)]
 pub struct Highlighter<'a> {
     pub controller: &'a HighlightController,
+    pub ignores: &'a IgnoreSettings,
     /// The logged-in login, `None` when anonymous.
     pub login: Option<&'a str>,
 }
@@ -67,6 +71,13 @@ pub fn traits_from_msg_id(msg_id: &str, announcement_color: Option<&str>) -> Mes
         _ => t.uncategorized_notification = true,
     }
     t
+}
+
+/// `processIgnorePhrases` on a copy of the message.
+fn process_ignores(ignores: &IgnoreSettings, m: &ChatMessage) -> ChatMessage {
+    let mut m = m.clone();
+    ignores.process_phrases(&mut m.text, &mut m.emotes);
+    m
 }
 
 fn chat_traits(m: &ChatMessage) -> MessageTraits {
@@ -122,6 +133,8 @@ pub struct Channel {
     pub is_mod: bool,
     pub is_vip: bool,
     pub is_staff: bool,
+    /// From the `broadcaster` badge in `USERSTATE`.
+    pub is_broadcaster: bool,
     /// The last message we sent, to get around Twitch's duplicate check.
     pub last_sent_message: String,
     /// This channel's FFZ, BTTV and 7TV emotes.
@@ -150,6 +163,7 @@ impl Channel {
             is_mod: false,
             is_vip: false,
             is_staff: false,
+            is_broadcaster: false,
             last_sent_message: String::new(),
             emotes: EmoteSets::default(),
             global_emotes: EmoteSets::default(),
@@ -165,6 +179,23 @@ impl Channel {
             self.messages.pop_front();
         }
         self.messages.push_back(message);
+    }
+
+    /// `MessageBuilder::isIgnored`.
+    fn is_ignored(&self, ignores: &IgnoreSettings, m: &ChatMessage) -> bool {
+        ignores.is_ignored(&IgnoreParams {
+            message: &m.text,
+            user_id: m.sender_id.as_deref().unwrap_or_default(),
+            user_login: "",
+            is_mod: self.is_mod,
+            is_broadcaster: self.is_broadcaster(),
+        })
+    }
+
+    /// Whether we are this channel's broadcaster. Set from `USERSTATE`'s
+    /// broadcaster badge.
+    pub fn is_broadcaster(&self) -> bool {
+        self.is_broadcaster
     }
 
     /// `/mentions`, `/whispers` and other channels that aren't a Twitch
@@ -184,8 +215,10 @@ impl Channel {
     /// isn't shown.
     pub fn apply(&mut self, event: &TwitchEvent) -> bool {
         let none = HighlightController::default();
+        let ignores = IgnoreSettings::default();
         let highlighter = Highlighter {
             controller: &none,
+            ignores: &ignores,
             login: None,
         };
         self.apply_highlighted(event, &highlighter, &mut Vec::new())
@@ -201,11 +234,26 @@ impl Channel {
     ) -> bool {
         match event {
             TwitchEvent::Message(m) if m.channel == self.name => {
+                if self.is_ignored(highlighter.ignores, m) {
+                    return false;
+                }
+                let m = &process_ignores(highlighter.ignores, m);
                 let mut msg = Message::from_chat(m, &self.emotes, &self.global_emotes);
                 highlighter.apply(&mut msg, &m.text, chat_traits(m), alerts);
                 self.push(msg);
             }
             TwitchEvent::UserNotice(n) if n.channel == self.name => {
+                // parseUserNoticeMessageInto: the text and sender are
+                // checked before anything is shown.
+                if highlighter.ignores.is_ignored(&IgnoreParams {
+                    message: n.message.as_ref().map_or("", |m| m.text.as_str()),
+                    user_id: n.raw.tags.get("user-id").unwrap_or_default(),
+                    is_mod: self.is_mod,
+                    is_broadcaster: self.is_broadcaster(),
+                    ..IgnoreParams::default()
+                }) {
+                    return false;
+                }
                 let traits = traits_from_msg_id(&n.kind, n.raw.tags.get("msg-param-color"));
                 if !n.system_message.is_empty() {
                     // makeSystemMessageWithUser: highlights run on the system text.
@@ -222,6 +270,7 @@ impl Channel {
                     self.push(msg);
                 }
                 if let Some(m) = &n.message {
+                    let m = &process_ignores(highlighter.ignores, m);
                     let mut msg = Message::from_chat(m, &self.emotes, &self.global_emotes);
                     let mut traits = traits;
                     traits.first_message = m.first_message;
@@ -243,6 +292,7 @@ impl Channel {
                     let has = |name: &str| badges.iter().any(|b| b.name == name);
                     self.is_vip = has("vip");
                     self.is_staff = has("staff");
+                    self.is_broadcaster = has("broadcaster");
                     if has("moderator") || has("lead_moderator") {
                         self.is_mod = true;
                     } else if let Some(m) = raw.tags.get("mod") {
@@ -356,6 +406,7 @@ pub struct ChatState {
     login: Option<String>,
     highlight_settings: HighlightSettings,
     highlights: HighlightController,
+    ignores: IgnoreSettings,
 }
 
 impl Default for ChatState {
@@ -373,6 +424,7 @@ impl Default for ChatState {
             login: None,
             highlight_settings: HighlightSettings::default(),
             highlights: HighlightController::new(&HighlightSettings::default(), None),
+            ignores: IgnoreSettings::default(),
         }
     }
 }
@@ -385,6 +437,16 @@ impl ChatState {
             WHISPERS_CHANNEL => Some(&self.whispers),
             _ => self.channels.iter().find(|c| c.name == name),
         }
+    }
+
+    pub fn ignores(&self) -> &IgnoreSettings {
+        &self.ignores
+    }
+
+    /// Ignored phrases, blocked users and their settings, used for new
+    /// messages from now on.
+    pub fn set_ignores(&mut self, ignores: IgnoreSettings) {
+        self.ignores = ignores;
     }
 
     pub fn highlight_settings(&self) -> &HighlightSettings {
@@ -490,6 +552,7 @@ impl ChatState {
             ClientEvent::Event(event) => {
                 let highlighter = Highlighter {
                     controller: &self.highlights,
+                    ignores: &self.ignores,
                     login: self.login.as_deref(),
                 };
                 let mut mentions = Vec::new();
@@ -529,12 +592,21 @@ impl ChatState {
 impl ChatState {
     /// `IrcMessageHandler::handleWhisperMessage`.
     fn add_whisper(&mut self, m: &ChatMessage) {
+        if self.ignores.is_ignored(&IgnoreParams {
+            message: &m.text,
+            user_id: m.sender_id.as_deref().unwrap_or_default(),
+            ..IgnoreParams::default()
+        }) {
+            return;
+        }
+        let m = &process_ignores(&self.ignores, m);
         let mut msg = Message::from_chat(m, &EmoteSets::default(), &self.global_emotes);
         msg.channel = WHISPERS_CHANNEL.to_owned();
         msg.whisper_to = Some(m.channel.clone());
         self.last_user_that_whispered_me = Some(m.sender_login.clone());
         let highlighter = Highlighter {
             controller: &self.highlights,
+            ignores: &self.ignores,
             login: self.login.as_deref(),
         };
         let traits = MessageTraits {
@@ -687,6 +759,37 @@ mod tests {
             "psst"
         );
         assert!(state.channels[1].messages.is_empty(), "placeholder tab");
+    }
+
+    #[test]
+    fn ignores_hide_and_replace() {
+        let mut state = ChatState::default();
+        state.open("a");
+        let mut ignores = IgnoreSettings::default();
+        ignores.phrases.push(ignores::IgnorePhrase {
+            pattern: "spoiler".into(),
+            is_block: true,
+            ..Default::default()
+        });
+        ignores.phrases.push(ignores::IgnorePhrase {
+            pattern: "darn".into(),
+            ..Default::default()
+        });
+        ignores.blocked_user_ids.insert("7".into());
+        state.set_ignores(ignores);
+        state.apply(&ClientEvent::Event(event(":x!x@x PRIVMSG #a :a spoiler")));
+        state.apply(&ClientEvent::Event(event(
+            "@user-id=7 :y!y@y PRIVMSG #a :hi",
+        )));
+        state.apply(&ClientEvent::Event(event(":x!x@x PRIVMSG #a :oh darn")));
+        let texts: Vec<_> = state
+            .channel("a")
+            .unwrap()
+            .messages
+            .iter()
+            .map(|m| m.text.clone())
+            .collect();
+        assert_eq!(texts, ["oh ***"]);
     }
 
     #[test]
