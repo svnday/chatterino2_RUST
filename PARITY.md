@@ -180,6 +180,13 @@ Settings dialog pages, ported from `widgets/dialogs/SettingsDialog.cpp` and
 defaults is in `singletons/Settings.hpp`; the Rust settings must use the
 same keys so a C++ `settings.json` can be imported.
 
+The store is the `chatterino-settings` crate: every typed setting of
+`Settings.hpp` (plus theme and current account) with its C++ path and
+default, the pajlada `settings.json` layout (nested objects, 4-space
+indent, unknown keys kept), `.tmp` recovery, nine `.bkp-N` backups,
+snapshots for Cancel, and versioned migrations. Still missing: the
+restore-backups dialog and wiring each setting to the features that use it.
+
 | Page                                                                                                                                                                                                             | Phase |
 | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----- |
 | General (Interface, Chat, Messages, Emotes, Streamer Mode, Link Previews, Beta, Browser Integration, AppData & Cache, Sound, Advanced, Chat title, Visible badges, Overlay, Search, Miscellaneous; 170+ options) | 4–6   |
