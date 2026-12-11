@@ -696,6 +696,7 @@ dependencies = [
  "arboard",
  "chatterino-core",
  "chatterino-helix",
+ "chatterino-liveupdates",
  "chatterino-providers",
  "chatterino-twitch",
  "chrono",

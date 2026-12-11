@@ -19,6 +19,8 @@ use crate::accounts::{self, Account};
 use crate::chat_view::ChatView;
 use crate::emotes::EmoteLoader;
 use crate::images::ImageStore;
+use crate::twitch_services::TwitchServices;
+use chatterino_core::split_header::{self, HeaderSettings};
 
 const TABS_KEY: &str = "tabs";
 /// Chatterino's `/behaviour/allowDuplicateMessages` setting, default on.
@@ -112,6 +114,8 @@ pub struct ChatterinoApp {
     dragging: Option<ResizeHandle>,
     /// The Helix API as the current account (`getHelix()`).
     helix: chatterino_helix::Helix,
+    /// Live status, message history and live emote updates.
+    services: TwitchServices,
 }
 
 impl ChatterinoApp {
@@ -134,6 +138,13 @@ impl ChatterinoApp {
         let helix = chatterino_helix::Helix::new(http.clone());
         update_helix(&helix, account.as_ref());
         let images = ImageStore::new(runtime.clone(), http.clone(), cc.egui_ctx.clone());
+        let mut services = TwitchServices::new(
+            runtime.clone(),
+            http.clone(),
+            helix.clone(),
+            cc.egui_ctx.clone(),
+        );
+        services.set_user_id(account.as_ref().map_or("", |a| a.user_id.as_str()));
         let mut emotes = EmoteLoader::new(runtime.clone(), http, cc.egui_ctx.clone());
         emotes.set_auth(account.as_ref().and_then(helix_auth));
         emotes.load_globals();
@@ -184,6 +195,7 @@ impl ChatterinoApp {
             channel_dialog: None,
             dragging: None,
             helix,
+            services,
         };
         app.sync_channels();
         app
@@ -196,6 +208,8 @@ impl ChatterinoApp {
         self.events = events;
         self.emotes.set_auth(account.as_ref().and_then(helix_auth));
         update_helix(&self.helix, account.as_ref());
+        self.services
+            .set_user_id(account.as_ref().map_or("", |a| a.user_id.as_str()));
         self.account = account;
         self.state.connected = false;
         self.state.status = "Connecting...".to_owned();
@@ -806,9 +820,11 @@ impl ChatterinoApp {
         // the add-split button on the right.
         let header = egui::Rect::from_min_size(rect.min, vec2(rect.width(), HEADER_HEIGHT));
         let channel = channel_name.as_deref().and_then(|c| self.state.channel(c));
-        let title = channel
-            .map(|c| c.name.clone())
-            .unwrap_or_else(|| "<empty>".to_owned());
+        // SplitHeader::updateChannelText
+        let (title, tooltip) = channel.map_or_else(
+            || ("<empty>".to_owned(), String::new()),
+            |c| split_header::header_text(c, HeaderSettings::default()),
+        );
         let modes = channel
             .map(|c| room_modes(&c.room_state, self.has_mod_rights(c)))
             .unwrap_or_default();
@@ -828,6 +844,14 @@ impl ChatterinoApp {
             FontId::proportional(13.0),
             ui.visuals().strong_text_color(),
         );
+        if !tooltip.is_empty() {
+            ui.interact(
+                header,
+                ui.scope_id().with(("split-title", id)),
+                egui::Sense::hover(),
+            )
+            .on_hover_text(&tooltip);
+        }
         let mut header_ui = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(header.shrink2(vec2(4.0, 2.0)))
@@ -971,8 +995,10 @@ impl eframe::App for ChatterinoApp {
             {
                 self.emotes.load_channel(&room.channel, room_id);
             }
+            self.services.on_event(&event, &mut self.state);
             self.state.apply(&event);
         }
+        self.services.poll(&mut self.state);
         self.images.poll();
         self.emotes.poll(&mut self.state);
         self.login_window();

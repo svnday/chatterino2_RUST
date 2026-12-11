@@ -16,6 +16,7 @@ path = "src/main.rs"
 arboard.workspace = true
 chatterino-core.workspace = true
 chatterino-helix.workspace = true
+chatterino-liveupdates.workspace = true
 chatterino-providers.workspace = true
 image.workspace = true
 reqwest.workspace = true
