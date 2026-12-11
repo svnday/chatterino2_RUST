@@ -240,6 +240,32 @@ impl Helix {
         first_or_not_found(self.fetch_users(&[id], &[]).await?)
     }
 
+    /// `Helix::blockUser`. The C++ reports any failure the same way.
+    /// <https://dev.twitch.tv/docs/api/reference#block-user>
+    pub async fn block_user(&self, target_user_id: &str) -> Result<(), Error> {
+        self.send(self.request(
+            Method::PUT,
+            "users/blocks",
+            &[("target_user_id", target_user_id)],
+        ))
+        .await
+        .map_err(|f| f.into_error(|_, _| ErrorKind::Unknown))?;
+        Ok(())
+    }
+
+    /// `Helix::unblockUser`.
+    /// <https://dev.twitch.tv/docs/api/reference#unblock-user>
+    pub async fn unblock_user(&self, target_user_id: &str) -> Result<(), Error> {
+        self.send(self.request(
+            Method::DELETE,
+            "users/blocks",
+            &[("target_user_id", target_user_id)],
+        ))
+        .await
+        .map_err(|f| f.into_error(|_, _| ErrorKind::Unknown))?;
+        Ok(())
+    }
+
     /// `Helix::getChannelFollowers`: the follower count, and when `user_id`
     /// is given, whether and since when that user follows.
     /// <https://dev.twitch.tv/docs/api/reference/#get-channel-followers>
