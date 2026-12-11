@@ -135,6 +135,11 @@ pub struct ChatterinoApp {
     dragging: Option<ResizeHandle>,
     /// Every setting, saved in `settings.json` next to the layout.
     settings: Settings,
+    /// `/accounts/current` as last applied; a change switches accounts
+    /// (`currentUsername.connect` in `TwitchAccountManager::load`).
+    current_username: String,
+    /// The `AccountSwitchPopup` is open.
+    account_popup: bool,
     settings_dialog: SettingsDialog,
     /// The Helix API as the current account (`getHelix()`).
     helix: chatterino_helix::Helix,
@@ -154,8 +159,24 @@ impl ChatterinoApp {
             .storage
             .and_then(|s| eframe::get_value(s, TABS_KEY))
             .unwrap_or_default();
-        let account =
-            accounts::from_env().or_else(|| saved.account.as_deref().and_then(accounts::load));
+        egui_extras::install_image_loaders(&cc.egui_ctx);
+        let mut settings = match settings_dir() {
+            Some(dir) => {
+                carry_over_settings_file(&dir);
+                let (settings, err) = Settings::load(&dir);
+                if let Some(err) = err {
+                    tracing::warn!("settings.json: {err}");
+                }
+                settings
+            }
+            None => Settings::in_memory(),
+        };
+        // TwitchAccountManager::load: the current account from settings.
+        if let Some(login) = saved.account.as_deref() {
+            accounts::migrate_single_account(&mut settings, login);
+        }
+        let current_username = accounts::current_username(&settings);
+        let account = accounts::from_env().or_else(|| accounts::load_current(&settings));
 
         let (client, events) = start_client(&runtime, &cc.egui_ctx, account.as_ref());
         let http = chatterino_providers::http_client();
@@ -171,17 +192,6 @@ impl ChatterinoApp {
         emotes.set_auth(account.as_ref().and_then(helix_auth));
         emotes.load_globals();
 
-        egui_extras::install_image_loaders(&cc.egui_ctx);
-        let settings = match settings_dir() {
-            Some(dir) => {
-                let (settings, err) = Settings::load(&dir);
-                if let Some(err) = err {
-                    tracing::warn!("settings.json: {err}");
-                }
-                settings
-            }
-            None => Settings::in_memory(),
-        };
         let mut services = TwitchServices::new(
             runtime.clone(),
             http.clone(),
@@ -253,6 +263,8 @@ impl ChatterinoApp {
             channel_dialog: None,
             dragging: None,
             settings,
+            current_username,
+            account_popup: false,
             settings_dialog: SettingsDialog::default(),
             helix,
             services,
@@ -307,10 +319,10 @@ impl ChatterinoApp {
             client_id: client_id.trim().to_owned(),
             token: chatterino_twitch::auth::clean_token(oauth_token),
         };
-        accounts::save(&account).map_err(|err| {
+        accounts::add(&mut self.settings, &account).map_err(|err| {
             format!("Could not save the account in the credential manager: {err}")
         })?;
-        self.switch_account(Some(account));
+        self.settings.save();
         Ok(())
     }
 
@@ -349,11 +361,15 @@ impl ChatterinoApp {
         }
     }
 
-    fn log_out(&mut self) {
-        if let Some(account) = &self.account {
-            accounts::forget(&account.login);
+    /// Follows `/accounts/current`: switching in the account popup, adding
+    /// an account or removing the current one changes it.
+    fn follow_current_account(&mut self) {
+        let current = accounts::current_username(&self.settings);
+        if current == self.current_username {
+            return;
         }
-        self.switch_account(None);
+        self.current_username = current;
+        self.switch_account(accounts::load_current(&self.settings));
     }
 
     fn login_window(&mut self) {
@@ -469,23 +485,72 @@ impl ChatterinoApp {
         }
     }
 
+    /// The user button and its `AccountSwitchPopup`: " - anonymous - " and
+    /// every account; clicking one makes it current. "Manage Accounts"
+    /// opens the settings on the Accounts page.
     fn account_button(&mut self, ui: &mut egui::Ui) {
-        match self.account.clone() {
-            Some(account) => {
-                ui.menu_button(&account.login, |ui| {
-                    if ui.button("Add account...").clicked() {
-                        self.login.open = true;
-                    }
-                    if ui.button("Log out").clicked() {
-                        self.log_out();
+        let label = self
+            .account
+            .as_ref()
+            .map_or("Log in".to_owned(), |a| a.login.clone());
+        let button = ui.button(label);
+        if button.clicked() {
+            if accounts::list(&self.settings).is_empty() && self.account.is_none() {
+                self.login.open = true;
+            } else {
+                self.account_popup = !self.account_popup;
+            }
+        }
+        if !self.account_popup {
+            return;
+        }
+        let current = self.account.as_ref().map(|a| a.login.clone());
+        let mut chosen = None;
+        let mut manage = false;
+        let area = egui::Area::new(egui::Id::unique("account-switch-popup"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(button.rect.left_bottom())
+            .pivot(egui::Align2::RIGHT_TOP)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_width(200.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(160.0)
+                        .show(ui, |ui| {
+                            let anon = current.is_none();
+                            if ui
+                                .selectable_label(anon, accounts::ANONYMOUS_USERNAME_LABEL)
+                                .clicked()
+                            {
+                                chosen = Some(String::new());
+                            }
+                            for account in accounts::list(&self.settings) {
+                                let selected = current
+                                    .as_deref()
+                                    .is_some_and(|c| c.eq_ignore_ascii_case(&account.username));
+                                if ui.selectable_label(selected, &account.username).clicked() {
+                                    chosen = Some(account.username);
+                                }
+                            }
+                        });
+                    ui.separator();
+                    if ui.button("Manage Accounts").clicked() {
+                        manage = true;
                     }
                 });
-            }
-            None => {
-                if ui.button("Log in").clicked() {
-                    self.login.open = true;
-                }
-            }
+            });
+        // `FocusOutAction::Hide`
+        if area.response.clicked_elsewhere() && !button.clicked() {
+            self.account_popup = false;
+        }
+        if let Some(name) = chosen {
+            accounts::set_current(&mut self.settings, &name);
+            self.settings.save();
+            self.account_popup = false;
+        }
+        if manage {
+            self.account_popup = false;
+            self.open_settings(Preference::Accounts);
         }
     }
 
@@ -1212,6 +1277,10 @@ impl eframe::App for ChatterinoApp {
         }
         self.images.poll();
         self.emotes.poll(&mut self.state);
+        if self.settings_dialog.take_login_request() {
+            self.login.open = true;
+        }
+        self.follow_current_account();
         self.login_window();
         self.channel_dialog_window();
         // Ctrl+P: the default "openSettings" window hotkey.
@@ -1219,8 +1288,11 @@ impl eframe::App for ChatterinoApp {
             self.open_settings(Preference::None);
         }
         let page_ctx = PageContext {
-            app_data_dir: settings_dir().and_then(|d| d.parent().map(PathBuf::from)),
-            cache_dir: settings_dir().and_then(|d| d.parent().map(|p| p.join("Cache"))),
+            settings_dir: settings_dir(),
+            app_data_dir: Paths::new(None).ok().map(|p| p.root),
+            cache_dir: Paths::new(None)
+                .ok()
+                .map(|p| p.cache_directory(&self.settings.get(&keys::CACHE_PATH))),
             font_label: format!(
                 "{}, {}pt",
                 self.settings.get(&keys::CHAT_FONT_FAMILY),
@@ -1241,7 +1313,8 @@ impl eframe::App for ChatterinoApp {
         let saved = SavedTabs {
             channels: Vec::new(),
             selected: 0,
-            account: self.account.as_ref().map(|a| a.login.clone()),
+            // The account list lives in settings now.
+            account: None,
         };
         eframe::set_value(storage, TABS_KEY, &saved);
         eframe::set_value(storage, HIGHLIGHTS_KEY, self.state.highlight_settings());
@@ -1269,6 +1342,23 @@ fn settings_dir() -> Option<PathBuf> {
 /// `chatterino_core::paths`; read once so tabs carry over.
 fn old_settings_dir() -> Option<PathBuf> {
     eframe::storage_dir("Chatterino Rust").map(|d| d.join("Settings"))
+}
+
+/// Copies `settings.json` from the folder the first Rust builds used, once,
+/// so settings made there aren't lost.
+fn carry_over_settings_file(dir: &std::path::Path) {
+    let new = dir.join(chatterino_settings::FILE_NAME);
+    if new.exists() {
+        return;
+    }
+    if let Some(old) = old_settings_dir().map(|d| d.join(chatterino_settings::FILE_NAME))
+        && old.exists()
+    {
+        let _ = std::fs::create_dir_all(dir);
+        if let Err(err) = std::fs::copy(&old, &new) {
+            tracing::warn!(%err, "could not copy the old settings.json");
+        }
+    }
 }
 
 /// A real Chatterino install's `window-layout.json`, to bring its tabs

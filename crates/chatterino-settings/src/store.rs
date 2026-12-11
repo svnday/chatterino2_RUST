@@ -18,6 +18,9 @@ use crate::Setting;
 use crate::value::SettingValue;
 
 /// File name inside the settings directory.
+/// Top-level key of the accounts, which snapshots leave alone.
+const ACCOUNTS_KEY: &str = "accounts";
+
 pub const FILE_NAME: &str = "settings.json";
 
 /// `settingsInstance->setBackupSlots(9)` in `Settings.cpp`.
@@ -247,6 +250,34 @@ impl Settings {
         self.generation += 1;
     }
 
+    /// `SettingManager::gRemoveSetting`: deletes the value (or the whole
+    /// object) at a path.
+    pub fn remove_raw(&mut self, path: &str) {
+        let parts: Vec<&str> = split_path(path).collect();
+        let Some((last, parents)) = parts.split_last() else {
+            return;
+        };
+        let mut obj = &mut self.doc;
+        for part in parents {
+            match obj.get_mut(*part).and_then(Value::as_object_mut) {
+                Some(next) => obj = next,
+                None => return,
+            }
+        }
+        if obj.remove(*last).is_some() {
+            self.unsaved = true;
+            self.generation += 1;
+        }
+    }
+
+    /// `SettingManager::getObjectKeys`: the keys of the object at a path.
+    pub fn object_keys(&self, path: &str) -> Vec<String> {
+        self.get_raw(path)
+            .and_then(Value::as_object)
+            .map(|o| o.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
     /// Reads a structured setting with serde; an empty `Vec` (or the
     /// type's default) when it's missing or malformed.
     pub fn get_serde<T: serde::de::DeserializeOwned + Default>(&self, path: &str) -> T {
@@ -306,11 +337,22 @@ impl Settings {
     }
 
     /// `Settings::restoreSnapshot`: puts back the values from the last
-    /// snapshot.
+    /// snapshot. Like the C++, which only snapshots `ChatterinoSetting`s,
+    /// the accounts (`/accounts`, kept by `TwitchAccountManager`) are left
+    /// as they are, so an account added or removed meanwhile stays so.
     pub fn restore_snapshot(&mut self) {
-        if let Some(snapshot) = self.snapshot.clone()
-            && snapshot != self.doc
-        {
+        if let Some(mut snapshot) = self.snapshot.clone() {
+            match self.doc.get(ACCOUNTS_KEY) {
+                Some(accounts) => {
+                    snapshot.insert(ACCOUNTS_KEY.to_owned(), accounts.clone());
+                }
+                None => {
+                    snapshot.remove(ACCOUNTS_KEY);
+                }
+            }
+            if snapshot == self.doc {
+                return;
+            }
             self.doc = snapshot;
             self.unsaved = true;
             self.generation += 1;

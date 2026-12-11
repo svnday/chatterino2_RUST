@@ -342,3 +342,71 @@ fn serde_helpers_round_trip() {
     let back: Vec<Nickname> = s.get_serde(keys::NICKNAMES);
     assert!(back.is_empty());
 }
+
+#[test]
+fn nicknames_match_like_cpp() {
+    use crate::nicknames::{Nickname, Nicknames, load, store};
+
+    // Plain names compare case-insensitively unless case-sensitive is on.
+    let plain = Nickname::new("Forsen", "Forsenn", false, false);
+    assert_eq!(plain.matches("forsen").as_deref(), Some("Forsenn"));
+    assert_eq!(plain.matches("forsenx"), None);
+    let cs = Nickname::new("Forsen", "x", false, true);
+    assert_eq!(cs.matches("forsen"), None);
+    assert_eq!(cs.matches("Forsen").as_deref(), Some("x"));
+
+    // Regexes replace every match, with Qt's \1 captures; no change = no match.
+    let re = Nickname::new("^(\\w+)bot$", "\\1 (bot) $5 \\\\", true, false);
+    assert_eq!(re.matches("NightBot").as_deref(), Some("Night (bot) $5 \\"));
+    assert_eq!(re.matches("nightbo"), None);
+    assert_eq!(Nickname::new("(", "x", true, false).matches("("), None);
+    assert_eq!(Nickname::new("", "x", true, false).matches("a"), None);
+    let re_cs = Nickname::new("a", "b", true, true);
+    assert_eq!(re_cs.matches("AaA").as_deref(), Some("AbA"));
+
+    // Stored like the C++ app; ints read as bools; the first match wins.
+    let mut settings = Settings::in_memory();
+    settings.set_raw(
+        keys::NICKNAMES,
+        json!([
+            {"name": "a", "replace": "first", "isRegex": 1, "isCaseSensitive": false},
+            {"name": "abc", "replace": "second", "isRegex": false, "isCaseSensitive": false}
+        ]),
+    );
+    let mut cache = Nicknames::default();
+    assert_eq!(
+        cache.match_nickname(&settings, "abc").as_deref(),
+        Some("firstbc")
+    );
+    let mut list = load(&settings);
+    assert!(list[0].is_regex);
+    list.remove(0);
+    store(&mut settings, &list);
+    assert_eq!(
+        cache.match_nickname(&settings, "ABC").as_deref(),
+        Some("second")
+    );
+    assert_eq!(
+        settings.get_raw(keys::NICKNAMES).unwrap(),
+        &json!([{"name": "abc", "replace": "second", "isRegex": false, "isCaseSensitive": false}])
+    );
+}
+
+#[test]
+fn snapshot_leaves_accounts_alone_and_remove_works() {
+    let mut s = Settings::in_memory();
+    s.set_raw("/accounts/uid1/username", json!("a"));
+    s.set(&keys::SHOW_TIMESTAMPS, false);
+    s.save_snapshot();
+    s.set(&keys::SHOW_TIMESTAMPS, true);
+    s.set_raw("/accounts/uid2/username", json!("b"));
+    s.remove_raw("/accounts/uid1");
+    s.set(&keys::CURRENT_ACCOUNT, "b".to_owned());
+    s.restore_snapshot();
+    assert!(!s.get(&keys::SHOW_TIMESTAMPS));
+    assert_eq!(s.object_keys("/accounts"), ["uid2", "current"]);
+    assert_eq!(s.get(&keys::CURRENT_ACCOUNT), "b");
+    s.remove_raw("/missing/path");
+    s.remove_raw("/accounts");
+    assert!(s.object_keys("/accounts").is_empty());
+}

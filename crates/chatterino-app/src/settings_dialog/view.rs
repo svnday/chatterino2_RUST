@@ -48,6 +48,8 @@ pub enum Action {
     ResetCachePath,
     ClearCache,
     OpenFontDialog,
+    ImportImageUploader,
+    ExportImageUploader,
 }
 
 pub enum Kind {
@@ -325,6 +327,8 @@ pub enum Item {
 /// App state the pages show but don't own.
 #[derive(Default)]
 pub struct PageContext {
+    /// `Paths::settingsDirectory`, shown on the About page.
+    pub settings_dir: Option<std::path::PathBuf>,
     pub app_data_dir: Option<std::path::PathBuf>,
     pub cache_dir: Option<std::path::PathBuf>,
     /// The chat font's current family and size, for the font row.
@@ -893,6 +897,10 @@ pub fn rich_label(ui: &mut egui::Ui, rich: &str, color: egui::Color32) {
             match link {
                 Some(url) => {
                     ui.hyperlink_to(text, url);
+                }
+                // A lone space between links would be trimmed away.
+                None if text.trim().is_empty() => {
+                    ui.add_space(4.0 * text.chars().count() as f32);
                 }
                 None => {
                     ui.label(egui::RichText::new(text).color(color));

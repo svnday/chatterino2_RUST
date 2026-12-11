@@ -14,7 +14,9 @@
 //! ```
 
 pub mod enums;
+pub mod image_uploader;
 pub mod keys;
+pub mod nicknames;
 mod store;
 mod value;
 
