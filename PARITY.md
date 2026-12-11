@@ -130,12 +130,12 @@ These were built before this inventory and don't match the C++ app yet.
 
 ## Input
 
-| Feature                                                                                                                    | C++ source                                                            | Status | Phase |
-| -------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- | ------ | ----- |
+| Feature                                                                                                                                                              | C++ source                                                            | Status | Phase |
+| -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- | ------ | ----- |
 | Input box: multiline ✅, Enter / Ctrl+Enter (keep text) ✅, history up/down ✅; message length counter, send button, search history, reply mode (`Replying to @`) ⬜ | `widgets/splits/SplitInput.cpp` (2k lines), `ResizingTextEdit.cpp`    | 🟡     | 2–4   |
-| Tab completion: users, emotes, commands; classic vs smart emote strategy; completion popup                                 | `controllers/completion/*`, `widgets/splits/InputCompletionPopup.cpp` | ⬜     | 4     |
-| Input highlighting and spell checking (Hunspell dictionaries)                                                              | `widgets/splits/InputHighlighter.cpp`, `controllers/spellcheck/*`     | ⬜     | 6     |
-| Image upload (custom uploader, ask on upload)                                                                              | `singletons/ImageUploader.cpp`, `util/ImageUploader.cpp`              | ⬜     | 6     |
+| Tab completion: users, emotes, commands; classic vs smart emote strategy; completion popup                                                                           | `controllers/completion/*`, `widgets/splits/InputCompletionPopup.cpp` | ⬜     | 4     |
+| Input highlighting and spell checking (Hunspell dictionaries)                                                                                                        | `widgets/splits/InputHighlighter.cpp`, `controllers/spellcheck/*`     | ⬜     | 6     |
+| Image upload (custom uploader, ask on upload)                                                                                                                        | `singletons/ImageUploader.cpp`, `util/ImageUploader.cpp`              | ⬜     | 6     |
 
 ## Commands
 
