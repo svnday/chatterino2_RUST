@@ -113,6 +113,7 @@ impl TwitchClient {
     /// Starts the client on the current tokio runtime and returns a handle
     /// plus the receiver for its events.
     pub fn connect(config: ClientConfig) -> (Self, mpsc::UnboundedReceiver<ClientEvent>) {
+        install_crypto_provider();
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
         let anonymous = config.credentials == Credentials::Anonymous;
@@ -184,6 +185,18 @@ impl TwitchClient {
 
     fn command(&self, cmd: Command) -> Result<(), ClientError> {
         self.commands.send(cmd).map_err(|_| ClientError::Closed)
+    }
+}
+
+/// rustls needs a process-wide crypto provider for `wss://`. Install `ring`
+/// unless the application already installed one, so the client keeps working
+/// even if another dependency later enables a second provider. `ring` is used
+/// over `aws-lc-rs` because it builds on Windows without CMake or NASM.
+#[allow(deprecated)] // rustls marks ring as lacking post-quantum key exchange.
+fn install_crypto_provider() {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        // Losing a race with another installer is fine.
+        let _ = rustls::crypto::ring::default_provider().install_default();
     }
 }
 

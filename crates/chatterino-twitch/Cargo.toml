@@ -11,6 +11,7 @@ repository.workspace = true
 chatterino-irc.workspace = true
 fastrand.workspace = true
 futures-util.workspace = true
+rustls.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true

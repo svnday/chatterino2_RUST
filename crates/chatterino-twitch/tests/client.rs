@@ -202,3 +202,24 @@ async fn dropped_connection_retries_with_backoff() {
     assert_eq!(expect_line(&mut ws, "JOIN").await, "JOIN #chan");
     assert_eq!(expect_line(&mut ws, "JOIN").await, "JOIN #other");
 }
+
+/// Regression test: a `wss://` URL must reach the TLS handshake instead of
+/// panicking because rustls has no crypto provider.
+#[tokio::test]
+async fn tls_connect_does_not_panic() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("wss://localhost:{}", listener.local_addr().unwrap().port());
+    let (_client, mut events) = TwitchClient::connect(ClientConfig {
+        url,
+        ..ClientConfig::default()
+    });
+    // Accept and immediately drop: the TLS handshake fails cleanly.
+    let (tcp, _) = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
+    drop(tcp);
+    match next_event(&mut events).await {
+        ClientEvent::Disconnected { reason, .. } => {
+            assert!(reason.contains("connect failed"), "{reason}")
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
