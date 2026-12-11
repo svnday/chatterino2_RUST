@@ -35,6 +35,8 @@ pub struct LiveState {
     pub status: StreamStatus,
     /// `nameOptions.actualDisplayName`, e.g. `Pajlada` or `한국어`.
     pub display_name: String,
+    /// The last live emote update line, for merging quick changes.
+    pub last_update: crate::live_emotes::LastLiveUpdate,
 }
 
 /// `/extraChannels/live/showTitle`, off by default: "x is live!" instead

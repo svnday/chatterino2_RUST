@@ -6,6 +6,7 @@
 pub mod color;
 pub mod layout;
 pub mod live;
+pub mod live_emotes;
 mod message;
 pub mod recent_messages;
 pub mod send;
