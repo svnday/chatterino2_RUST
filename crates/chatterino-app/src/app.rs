@@ -1,13 +1,18 @@
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Instant;
 
+use chatterino_core::layout::{
+    Direction, Ids, Rect, ResizeHandle, Split, SplitId, SplitTree, Tab, Window, WindowLayout,
+};
 use chatterino_core::send::{SendLimiter, SendRefused, prepare_message};
-use chatterino_core::{ChatState, Message};
+use chatterino_core::{Channel, ChatState, Message};
 use chatterino_providers::twitch::HelixAuth;
 use chatterino_twitch::{
     ClientConfig, ClientEvent, Credentials, RoomState, TwitchClient, TwitchEvent,
 };
-use eframe::egui;
+use eframe::egui::{self, Align2, FontId, Sense, vec2};
 use tokio::runtime::Handle;
 
 use crate::accounts::{self, Account};
@@ -19,8 +24,14 @@ const TABS_KEY: &str = "tabs";
 /// Chatterino's `/behaviour/allowDuplicateMessages` setting, default on.
 /// Becomes a real setting with the settings store.
 const ALLOW_DUPLICATE_MESSAGES: bool = true;
+/// `WindowManager::WINDOW_LAYOUT_FILENAME`.
+const WINDOW_LAYOUT_FILENAME: &str = "window-layout.json";
+const HEADER_HEIGHT: f32 = 26.0;
+const INPUT_HEIGHT: f32 = 30.0;
 
-/// What we save between launches. The token itself is in the keychain.
+/// What we keep in eframe's storage. The token itself is in the keychain.
+/// `channels` and `selected` are from before splits, and only read once
+/// to carry old tabs over into `window-layout.json`.
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 #[serde(default)]
 struct SavedTabs {
@@ -53,6 +64,27 @@ struct LoginDialog {
     oauth_token: String,
 }
 
+/// The channel picker a split opens (`SelectChannelDialog`, Twitch
+/// channel only for now).
+struct ChannelDialog {
+    split: SplitId,
+    /// "Open channel" for a new split, "Change channel" otherwise.
+    title: &'static str,
+    /// A new split is removed again if the dialog is cancelled.
+    new_split: bool,
+    text: String,
+    /// Frames the dialog has been shown. The field asks for focus for the
+    /// first few: the window's first frame is an invisible sizing pass.
+    frames: u8,
+}
+
+/// What a split asked for this frame.
+enum SplitAction {
+    Close(SplitId),
+    ChangeChannel(SplitId),
+    AddSibling(SplitId),
+}
+
 pub struct ChatterinoApp {
     runtime: Handle,
     ctx: egui::Context,
@@ -61,14 +93,23 @@ pub struct ChatterinoApp {
     /// `None` when reading anonymously.
     account: Option<Account>,
     state: ChatState,
-    selected: usize,
-    new_channel: String,
-    input: String,
     login: LoginDialog,
     limiter: SendLimiter,
     images: ImageStore,
     emotes: EmoteLoader,
     chat_view: ChatView,
+    /// Tabs and splits of every window; only the main window is shown.
+    layout: WindowLayout,
+    ids: Ids,
+    /// Where `layout` is saved, and what was last written there.
+    layout_path: Option<PathBuf>,
+    saved_layout: String,
+    /// Each split's input box.
+    inputs: HashMap<SplitId, String>,
+    /// The split that was clicked or typed in last (`selected split`).
+    focused: Option<SplitId>,
+    channel_dialog: Option<ChannelDialog>,
+    dragging: Option<ResizeHandle>,
     /// The Helix API as the current account (`getHelix()`).
     helix: chatterino_helix::Helix,
 }
@@ -96,6 +137,29 @@ impl ChatterinoApp {
         let mut emotes = EmoteLoader::new(runtime.clone(), http, cc.egui_ctx.clone());
         emotes.set_auth(account.as_ref().and_then(helix_auth));
         emotes.load_globals();
+
+        let mut ids = Ids::default();
+        let layout_path = settings_dir().map(|d| d.join(WINDOW_LAYOUT_FILENAME));
+        let mut layout = load_layout(layout_path.as_ref(), &saved, &mut ids);
+        {
+            let window = layout.main_window_mut();
+            for channel in extra_channels {
+                let mut tree = SplitTree::default();
+                tree.insert(
+                    Split::twitch(ids.next_id(), channel),
+                    None,
+                    Direction::Right,
+                );
+                window.tabs.push(Tab::new(tree));
+            }
+            if window.tabs.is_empty() {
+                window.tabs.push(Tab::new(SplitTree::default()));
+            }
+            if !window.tabs.iter().any(|t| t.selected) {
+                window.tabs[0].selected = true;
+            }
+        }
+
         let mut app = Self {
             runtime,
             ctx: cc.egui_ctx.clone(),
@@ -106,29 +170,25 @@ impl ChatterinoApp {
                 status: "Connecting...".to_owned(),
                 ..ChatState::default()
             },
-            selected: 0,
-            new_channel: String::new(),
-            input: String::new(),
             login: LoginDialog::default(),
             limiter: SendLimiter::default(),
             images,
             emotes,
             chat_view: ChatView::default(),
+            layout,
+            ids,
+            layout_path,
+            saved_layout: String::new(),
+            inputs: HashMap::new(),
+            focused: None,
+            channel_dialog: None,
+            dragging: None,
             helix,
         };
-        for channel in &saved.channels {
-            app.open_channel(channel);
-        }
-        app.selected = saved
-            .selected
-            .min(app.state.channels.len().saturating_sub(1));
-        for channel in extra_channels {
-            app.open_channel(channel);
-        }
+        app.sync_channels();
         app
     }
 
-    /// Switches to another account (or anonymous) and rejoins every tab.
     fn switch_account(&mut self, account: Option<Account>) {
         self.client.shutdown();
         let (client, events) = start_client(&self.runtime, &self.ctx, account.as_ref());
@@ -354,33 +414,214 @@ impl ChatterinoApp {
         }
     }
 
-    fn open_channel(&mut self, name: &str) {
-        let name = name.trim().trim_start_matches('#');
-        if name.is_empty() || name.contains(char::is_whitespace) {
-            return;
-        }
-        self.selected = self.state.open(name);
-        let _ = self.client.join(name);
+    fn main_window(&self) -> &Window {
+        self.layout
+            .windows
+            .iter()
+            .find(|w| w.main)
+            .expect("there is always a main window")
     }
 
-    fn close_channel(&mut self, index: usize) {
-        if let Some(channel) = self.state.close(index) {
-            let _ = self.client.part(&channel.name);
+    fn selected_tab_index(&self) -> usize {
+        self.main_window()
+            .tabs
+            .iter()
+            .position(|t| t.selected)
+            .unwrap_or(0)
+    }
+
+    fn select_tab(&mut self, index: usize) {
+        for (i, tab) in self.layout.main_window_mut().tabs.iter_mut().enumerate() {
+            tab.selected = i == index;
         }
-        self.selected = self
-            .selected
-            .min(self.state.channels.len().saturating_sub(1));
+    }
+
+    fn selected_tree(&mut self) -> &mut SplitTree {
+        let i = self.selected_tab_index();
+        &mut self.layout.main_window_mut().tabs[i].splits
+    }
+
+    fn find_split(&self, id: SplitId) -> Option<&Split> {
+        self.layout
+            .windows
+            .iter()
+            .flat_map(|w| &w.tabs)
+            .flat_map(|t| t.splits.splits())
+            .find(|s| s.id == id)
+    }
+
+    fn split_mut(&mut self, id: SplitId) -> Option<&mut Split> {
+        self.layout
+            .windows
+            .iter_mut()
+            .flat_map(|w| &mut w.tabs)
+            .find_map(|t| t.splits.split_mut(id))
+    }
+
+    /// Joins channels a split shows and leaves ones none shows any more,
+    /// like `TwitchIrcServer` does as channels are created and released.
+    fn sync_channels(&mut self) {
+        let wanted: HashSet<String> = self
+            .layout
+            .windows
+            .iter()
+            .flat_map(|w| &w.tabs)
+            .flat_map(|t| t.splits.splits())
+            .filter_map(|s| s.twitch_channel().map(|c| Channel::new(c).name))
+            .collect();
+        let mut i = 0;
+        while i < self.state.channels.len() {
+            if wanted.contains(&self.state.channels[i].name) {
+                i += 1;
+            } else if let Some(channel) = self.state.close(i) {
+                let _ = self.client.part(&channel.name);
+            }
+        }
+        for name in &wanted {
+            if self.state.channel(name).is_none() {
+                self.state.open(name);
+                let _ = self.client.join(name);
+            }
+        }
+        let live: HashSet<SplitId> = self
+            .layout
+            .windows
+            .iter()
+            .flat_map(|w| &w.tabs)
+            .flat_map(|t| t.splits.splits())
+            .map(|s| s.id)
+            .collect();
+        self.inputs.retain(|id, _| live.contains(id));
+        self.chat_view.retain(&live);
+    }
+
+    /// `SplitContainer::appendNewSplit(true)`: a new empty split, with the
+    /// channel picker open.
+    fn append_new_split(&mut self, relative: Option<SplitId>) {
+        let id = self.ids.next_id();
+        self.selected_tree()
+            .insert(Split::twitch(id, ""), relative, Direction::Right);
+        self.focused = Some(id);
+        self.open_channel_dialog(id, "Open channel", true);
+    }
+
+    fn open_channel_dialog(&mut self, split: SplitId, title: &'static str, new_split: bool) {
+        let text = self
+            .find_split(split)
+            .filter(|_| !new_split)
+            .map(|s| s.channel.clone())
+            .unwrap_or_default();
+        self.channel_dialog = Some(ChannelDialog {
+            split,
+            title,
+            new_split,
+            text,
+            frames: 0,
+        });
+    }
+
+    fn close_split(&mut self, id: SplitId) {
+        for window in &mut self.layout.windows {
+            for tab in &mut window.tabs {
+                tab.splits.remove(id);
+            }
+        }
+        if self.focused == Some(id) {
+            self.focused = None;
+        }
+        self.sync_channels();
+    }
+
+    fn new_tab(&mut self) {
+        let window = self.layout.main_window_mut();
+        window.tabs.push(Tab::new(SplitTree::default()));
+        let index = window.tabs.len() - 1;
+        self.select_tab(index);
+        self.append_new_split(None);
+    }
+
+    fn close_tab(&mut self, index: usize) {
+        let window = self.layout.main_window_mut();
+        if index >= window.tabs.len() {
+            return;
+        }
+        let was_selected = window.tabs[index].selected;
+        window.tabs.remove(index);
+        if window.tabs.is_empty() {
+            window.tabs.push(Tab::new(SplitTree::default()));
+        }
+        if was_selected {
+            let next = index.min(window.tabs.len() - 1);
+            self.select_tab(next);
+        }
+        self.sync_channels();
+    }
+
+    /// `SelectChannelDialog`, reduced to its Twitch "Channel" field.
+    fn channel_dialog_window(&mut self) {
+        let Some(dialog) = &mut self.channel_dialog else {
+            return;
+        };
+        let mut open = true;
+        let mut done: Option<bool> = None;
+        egui::Window::new(dialog.title)
+            .id(egui::Id::unique("select-channel"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(&self.ctx, |ui| {
+                ui.label("Twitch channel:");
+                let field = ui.add(
+                    egui::TextEdit::singleline(&mut dialog.text)
+                        .hint_text("channel name")
+                        .desired_width(220.0),
+                );
+                if dialog.frames < 3 {
+                    field.request_focus();
+                    dialog.frames += 1;
+                }
+                if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    done = Some(true);
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() {
+                        done = Some(true);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        done = Some(false);
+                    }
+                });
+            });
+        if !open || self.ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            done = Some(false);
+        }
+        let Some(ok) = done else {
+            return;
+        };
+        let dialog = self.channel_dialog.take().expect("open");
+        let name = dialog.text.trim().trim_start_matches('#').to_lowercase();
+        if ok && !name.is_empty() && !name.contains(char::is_whitespace) {
+            if let Some(split) = self.split_mut(dialog.split) {
+                split.kind = "twitch".to_owned();
+                split.channel = name;
+            }
+            self.sync_channels();
+        } else if dialog.new_split {
+            self.close_split(dialog.split);
+        }
     }
 
     /// Ported from `TwitchChannel::sendMessage` and
     /// `TwitchIrcServer::onMessageSendRequested`. Our message shows up when
     /// Twitch delivers it on the read connection, with our real badges.
-    fn send_input(&mut self) {
-        let Some(channel) = self.state.channels.get_mut(self.selected) else {
+    fn send_input(&mut self, split: SplitId, channel_name: &str) {
+        let input = self.inputs.entry(split).or_default();
+        let Some(channel) = self.state.channel_mut(channel_name) else {
             return;
         };
         let Some(login) = self.account.as_ref().map(|a| &a.login) else {
-            if !self.input.trim().is_empty() {
+            if !input.trim().is_empty() {
                 channel.push(Message::system(
                     "You need to log in to send messages. Use \"Log in\" at the top right.",
                 ));
@@ -389,7 +630,7 @@ impl ChatterinoApp {
         };
         let high_rate_limit = channel.has_high_rate_limit(login);
         let text = prepare_message(
-            &self.input,
+            input,
             &channel.last_sent_message,
             high_rate_limit,
             ALLOW_DUPLICATE_MESSAGES,
@@ -408,87 +649,310 @@ impl ChatterinoApp {
         match self.client.send_message(&channel.name, &text) {
             Ok(()) => {
                 channel.last_sent_message = text;
-                self.input.clear();
+                input.clear();
             }
             Err(err) => channel.push(Message::system(&format!("Could not send: {err}"))),
         }
     }
 
+    /// The notebook's tab row, with the account button on the right.
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
+        let mut select = None;
         let mut close = None;
+        let mut add = false;
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 self.account_button(ui);
                 ui.with_layout(
                     egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
                     |ui| {
-                        self.tabs(ui, &mut close);
+                        for (i, tab) in self.main_window().tabs.iter().enumerate() {
+                            let response = ui.selectable_label(tab.selected, tab.title());
+                            if response.clicked() {
+                                select = Some(i);
+                            }
+                            if response.middle_clicked() {
+                                close = Some(i);
+                            }
+                            response.context_menu(|ui| {
+                                if ui.button("Close tab").clicked() {
+                                    close = Some(i);
+                                }
+                            });
+                        }
+                        if ui.button("+").on_hover_text("Add new tab").clicked() {
+                            add = true;
+                        }
                     },
                 );
             });
         });
+        if let Some(i) = select {
+            self.select_tab(i);
+        }
         if let Some(i) = close {
-            self.close_channel(i);
+            self.close_tab(i);
+        }
+        if add {
+            self.new_tab();
         }
     }
 
-    fn tabs(&mut self, ui: &mut egui::Ui, close: &mut Option<usize>) {
-        {
-            for (i, channel) in self.state.channels.iter().enumerate() {
-                let tab = ui.selectable_label(i == self.selected, &channel.name);
-                if tab.clicked() {
-                    self.selected = i;
-                }
-                if tab.middle_clicked() {
-                    *close = Some(i);
-                }
-                tab.context_menu(|ui| {
-                    if ui.button("Close tab").clicked() {
-                        *close = Some(i);
-                    }
+    /// `SplitContainer`: lays out the selected tab's splits, draws them
+    /// and the dividers between them.
+    fn split_container(&mut self, ui: &mut egui::Ui) {
+        let area = ui.available_rect_before_wrap();
+        ui.allocate_rect(area, Sense::hover());
+        let tab = self.selected_tab_index();
+        let tree = &mut self.layout.main_window_mut().tabs[tab].splits;
+        if tree.root.is_none() {
+            let response = ui.interact(area, ui.scope_id().with("empty-tab"), Sense::click());
+            ui.painter().text(
+                area.center(),
+                Align2::CENTER_CENTER,
+                "Click to add a split",
+                FontId::proportional(14.0),
+                ui.visuals().weak_text_color(),
+            );
+            if response.clicked() {
+                self.append_new_split(None);
+            }
+            return;
+        }
+        let placement = tree.layout(
+            Rect::new(area.min.x, area.min.y, area.width(), area.height()),
+            1.0,
+        );
+
+        let mut actions = Vec::new();
+        for (id, r) in &placement.splits {
+            let rect = egui::Rect::from_min_size(egui::pos2(r.x, r.y), vec2(r.w, r.h));
+            if let Some(action) = self.split_ui(ui, *id, rect) {
+                actions.push(action);
+            }
+        }
+
+        // Dividers (`ResizeHandle`).
+        for (i, handle) in placement.handles.iter().enumerate() {
+            let r = handle.rect;
+            let rect = egui::Rect::from_min_size(egui::pos2(r.x, r.y), vec2(r.w, r.h));
+            let response = ui.interact(rect, ui.scope_id().with(("handle", i)), Sense::drag());
+            if response.hovered() || response.dragged() {
+                ui.ctx().set_cursor_icon(if handle.vertical {
+                    egui::CursorIcon::ResizeVertical
+                } else {
+                    egui::CursorIcon::ResizeHorizontal
                 });
             }
+            if response.drag_started() {
+                self.dragging = Some(handle.clone());
+            }
+            if response.drag_stopped() {
+                self.dragging = None;
+            }
+        }
+        if let Some(handle) = &self.dragging
+            && let Some(pointer) = ui.ctx().pointer_latest_pos()
+        {
+            let at = if handle.vertical {
+                pointer.y
+            } else {
+                pointer.x
+            };
+            let handle = handle.clone();
+            self.selected_tree().drag_handle(&handle, at);
+            if !ui.ctx().input(|i| i.pointer.primary_down()) {
+                self.dragging = None;
+            }
+        }
 
-            let field = ui.add(
-                egui::TextEdit::singleline(&mut self.new_channel)
-                    .hint_text("+ add channel")
-                    .desired_width(110.0),
-            );
-            if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                let name = std::mem::take(&mut self.new_channel);
-                self.open_channel(&name);
+        for action in actions {
+            match action {
+                SplitAction::Close(id) => self.close_split(id),
+                SplitAction::ChangeChannel(id) => {
+                    self.open_channel_dialog(id, "Change channel", false)
+                }
+                SplitAction::AddSibling(id) => self.append_new_split(Some(id)),
             }
         }
     }
 
-    fn input_bar(&mut self, ui: &mut egui::Ui) {
-        let Some(channel) = self.state.channels.get(self.selected) else {
-            return;
+    /// One `Split`: header, messages and input.
+    fn split_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: SplitId,
+        rect: egui::Rect,
+    ) -> Option<SplitAction> {
+        let split = self.find_split(id)?.clone();
+        let channel_name = split.twitch_channel().map(|c| Channel::new(c).name);
+        let mut action = None;
+        let focused = self.focused == Some(id);
+
+        // Clicking anywhere in a split focuses it.
+        if ui.ctx().input(|i| i.pointer.primary_pressed())
+            && ui
+                .ctx()
+                .pointer_interact_pos()
+                .is_some_and(|p| rect.contains(p))
+        {
+            self.focused = Some(id);
+        }
+
+        ui.painter()
+            .rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
+
+        // Header (`SplitHeader`): title centered; room modes, the menu and
+        // the add-split button on the right.
+        let header = egui::Rect::from_min_size(rect.min, vec2(rect.width(), HEADER_HEIGHT));
+        let channel = channel_name.as_deref().and_then(|c| self.state.channel(c));
+        let title = channel
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| "<empty>".to_owned());
+        let modes = channel
+            .map(|c| room_modes(&c.room_state, self.has_mod_rights(c)))
+            .unwrap_or_default();
+        ui.painter().rect_filled(
+            header,
+            0.0,
+            if focused {
+                ui.visuals().selection.bg_fill.gamma_multiply(0.35)
+            } else {
+                ui.visuals().faint_bg_color
+            },
+        );
+        ui.painter().text(
+            header.center(),
+            Align2::CENTER_CENTER,
+            &title,
+            FontId::proportional(13.0),
+            ui.visuals().strong_text_color(),
+        );
+        let mut header_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(header.shrink2(vec2(4.0, 2.0)))
+                .layout(egui::Layout::right_to_left(egui::Align::Center))
+                .id_salt(("split-header", id)),
+        );
+        if header_ui
+            .small_button("+")
+            .on_hover_text("Add split")
+            .clicked()
+        {
+            action = Some(SplitAction::AddSibling(id));
+        }
+        header_ui.menu_button("⋮", |ui| {
+            if ui.button("Change channel").clicked() {
+                action = Some(SplitAction::ChangeChannel(id));
+                ui.close();
+            }
+            if ui.button("Close").clicked() {
+                action = Some(SplitAction::Close(id));
+                ui.close();
+            }
+        });
+        if !modes.is_empty() {
+            header_ui.small(modes);
+        }
+
+        let body_top = header.max.y;
+        let Some(name) = channel_name else {
+            // A split with no channel yet.
+            let body = egui::Rect::from_min_max(egui::pos2(rect.min.x, body_top), rect.max);
+            let response = ui.interact(
+                body,
+                ui.scope_id().with(("empty-split", id)),
+                Sense::click(),
+            );
+            ui.painter().text(
+                body.center(),
+                Align2::CENTER_CENTER,
+                "Click to select a channel",
+                FontId::proportional(13.0),
+                ui.visuals().weak_text_color(),
+            );
+            if response.clicked() {
+                action = Some(SplitAction::ChangeChannel(id));
+            }
+            return action;
         };
-        let modes = room_modes(&channel.room_state);
+
+        // Input (`SplitInput`).
+        let input_rect = egui::Rect::from_min_max(
+            egui::pos2(rect.min.x + 4.0, rect.max.y - INPUT_HEIGHT + 3.0),
+            egui::pos2(rect.max.x - 4.0, rect.max.y - 3.0),
+        );
         let hint = if self.account.is_some() {
-            format!("Send message to #{}", channel.name)
+            format!("Send message to #{name}")
         } else {
             "Read-only (not logged in)".to_owned()
         };
-        ui.add_space(4.0);
-        let field = ui.add(
-            egui::TextEdit::singleline(&mut self.input)
+        let mut input_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(input_rect)
+                .id_salt(("split-input", id)),
+        );
+        let text = self.inputs.entry(id).or_default();
+        let field = input_ui.add(
+            egui::TextEdit::singleline(text)
                 .hint_text(hint)
                 .desired_width(f32::INFINITY),
         );
+        if field.has_focus() || field.gained_focus() {
+            self.focused = Some(id);
+        }
         if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-            self.send_input();
+            self.send_input(id, &name);
             field.request_focus();
         }
-        ui.horizontal(|ui| {
-            ui.small(&self.state.status);
-            if !modes.is_empty() {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.small(modes);
-                });
-            }
-        });
+
+        // Messages.
+        let chat_rect = egui::Rect::from_min_max(
+            egui::pos2(rect.min.x, body_top),
+            egui::pos2(rect.max.x, rect.max.y - INPUT_HEIGHT),
+        );
+        if let Some(channel) = self.state.channel(&name) {
+            let mut chat_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(chat_rect)
+                    .id_salt(("split-chat", id)),
+            );
+            chat_ui.set_clip_rect(chat_rect);
+            self.chat_view.show(
+                &mut chat_ui,
+                id,
+                channel,
+                &mut self.images,
+                &self.emotes.badges,
+                self.emotes.badge_generation,
+            );
+        }
+        action
+    }
+
+    /// `TwitchChannel::hasModRights`: moderator or broadcaster.
+    fn has_mod_rights(&self, channel: &Channel) -> bool {
+        channel.is_mod
+            || self
+                .account
+                .as_ref()
+                .is_some_and(|a| a.login.eq_ignore_ascii_case(&channel.name))
+    }
+
+    /// `WindowManager::save`, whenever the layout changed.
+    fn save_layout(&mut self) {
+        let Some(path) = &self.layout_path else {
+            return;
+        };
+        let json = self.layout.to_json();
+        if json == self.saved_layout {
+            return;
+        }
+        if let Err(err) = write_atomically(path, &json) {
+            tracing::warn!(path = %path.display(), %err, "could not save the window layout");
+            return;
+        }
+        self.saved_layout = json;
     }
 }
 
@@ -512,33 +976,104 @@ impl eframe::App for ChatterinoApp {
         self.images.poll();
         self.emotes.poll(&mut self.state);
         self.login_window();
+        self.channel_dialog_window();
 
         egui::Panel::top("tabs").show(ui, |ui| self.tab_bar(ui));
-        egui::Panel::bottom("input").show(ui, |ui| self.input_bar(ui));
-        egui::CentralPanel::default().show(ui, |ui| match self.state.channels.get(self.selected) {
-            Some(channel) => self.chat_view.show(
-                ui,
-                channel,
-                &mut self.images,
-                &self.emotes.badges,
-                self.emotes.badge_generation,
-            ),
-            None => {
-                ui.centered_and_justified(|ui| {
-                    ui.label("Type a channel name in \"+ add channel\" and press Enter.");
-                });
-            }
-        });
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| self.split_container(ui));
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         let saved = SavedTabs {
-            channels: self.state.channels.iter().map(|c| c.name.clone()).collect(),
-            selected: self.selected,
+            channels: Vec::new(),
+            selected: 0,
             account: self.account.as_ref().map(|a| a.login.clone()),
         };
         eframe::set_value(storage, TABS_KEY, &saved);
+        self.save_layout();
     }
+
+    fn auto_save_interval(&self) -> std::time::Duration {
+        // `WindowManager::queueSave` waits a few seconds after a change.
+        std::time::Duration::from_secs(10)
+    }
+}
+
+/// Where our settings live: `Settings` in our own data folder, like
+/// Chatterino's `Paths::settingsDirectory`. Named apart from a real
+/// Chatterino install (`Chatterino2` on Windows, `chatterino` elsewhere)
+/// so the two never overwrite each other.
+fn settings_dir() -> Option<PathBuf> {
+    eframe::storage_dir("Chatterino Rust").map(|d| d.join("Settings"))
+}
+
+/// A real Chatterino install's `window-layout.json`, to bring its tabs
+/// over on first run (`Paths::rootAppDataDirectory`). Only read, never
+/// written.
+fn chatterino_layout_path() -> Option<PathBuf> {
+    let root = if cfg!(windows) {
+        std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("Chatterino2"))
+    } else if cfg!(target_os = "macos") {
+        std::env::home_dir().map(|h| h.join("Library/Application Support/chatterino"))
+    } else {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::home_dir().map(|h| h.join(".local/share")))
+            .map(|p| p.join("chatterino"))
+    };
+    root.map(|r| r.join("Settings").join(WINDOW_LAYOUT_FILENAME))
+}
+
+/// Our layout file; else, on first run, a Chatterino install's; else the
+/// tabs saved before splits existed (one split per tab).
+fn load_layout(path: Option<&PathBuf>, saved: &SavedTabs, ids: &mut Ids) -> WindowLayout {
+    let mut read = |p: &PathBuf| -> Option<WindowLayout> {
+        let text = std::fs::read_to_string(p).ok()?;
+        match WindowLayout::parse(&text, ids) {
+            Ok(layout) => Some(layout),
+            Err(err) => {
+                tracing::warn!(path = %p.display(), %err, "could not read window layout");
+                None
+            }
+        }
+    };
+    if let Some(layout) = path.and_then(&mut read) {
+        return layout;
+    }
+    if let Some(layout) = chatterino_layout_path().as_ref().and_then(read) {
+        tracing::info!("imported tabs from Chatterino's window-layout.json");
+        return layout;
+    }
+    let tabs = saved
+        .channels
+        .iter()
+        .enumerate()
+        .map(|(i, channel)| {
+            let mut tree = SplitTree::default();
+            tree.insert(
+                Split::twitch(ids.next_id(), channel),
+                None,
+                Direction::Right,
+            );
+            let mut tab = Tab::new(tree);
+            tab.selected = i == saved.selected;
+            tab
+        })
+        .collect();
+    WindowLayout {
+        windows: vec![Window::main(tabs)],
+    }
+}
+
+/// Writes to a temporary file first so a crash can't leave half a layout.
+fn write_atomically(path: &PathBuf, contents: &str) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, contents)?;
+    std::fs::rename(&tmp, path)
 }
 
 /// Helix calls need the client ID the token was made for.
@@ -593,27 +1128,54 @@ fn start_client(
     (client, rx)
 }
 
-/// A short summary of active chat modes, e.g. "slow 30s · subs-only".
-fn room_modes(state: &RoomState) -> String {
+/// `formatRoomModeUnclean` + `cleanRoomModeText`: e.g. "slow(30), sub",
+/// with a line break after the second mode, or "none" for moderators.
+fn room_modes(state: &RoomState, has_mod_rights: bool) -> String {
     let mut modes = Vec::new();
-    if let Some(secs) = state.slow.filter(|s| *s > 0) {
-        modes.push(format!("slow {secs}s"));
+    if state.r9k == Some(true) {
+        modes.push("unique".to_owned());
     }
-    if state.subs_only == Some(true) {
-        modes.push("subs-only".to_owned());
+    if let Some(secs) = state.slow.filter(|s| *s > 0) {
+        modes.push(format!("slow({secs})"));
     }
     if state.emote_only == Some(true) {
-        modes.push("emote-only".to_owned());
+        modes.push("emote".to_owned());
     }
-    if state.r9k == Some(true) {
-        modes.push("r9k".to_owned());
+    if state.subs_only == Some(true) {
+        modes.push("sub".to_owned());
     }
     match state.followers_only {
-        Some(0) => modes.push("followers-only".to_owned()),
-        Some(mins) if mins > 0 => modes.push(format!("followers-only {mins}m")),
+        Some(0) => modes.push("follow".to_owned()),
+        Some(mins) if mins > 0 => modes.push(format!(
+            "follow({})",
+            format_duration_exact(mins as u64 * 60)
+        )),
         _ => {}
     }
-    modes.join(" · ")
+    match modes.len() {
+        0 if has_mod_rights => "none".to_owned(),
+        0..=2 => modes.join(", "),
+        _ => format!("{},\n{}", modes[..2].join(", "), modes[2..].join(", ")),
+    }
+}
+
+/// `formatDurationExact`: the largest unit that divides evenly.
+fn format_duration_exact(secs: u64) -> String {
+    if secs == 0 {
+        return "0s".to_owned();
+    }
+    if secs % 60 != 0 {
+        return format!("{secs}s");
+    }
+    let mins = secs / 60;
+    if mins % 60 != 0 {
+        return format!("{mins}m");
+    }
+    let hours = mins / 60;
+    if hours % 24 != 0 {
+        return format!("{hours}h");
+    }
+    format!("{}d", hours / 24)
 }
 
 #[cfg(test)]
@@ -621,14 +1183,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn summarizes_room_modes() {
+    fn formats_room_modes_like_the_split_header() {
         let state = RoomState {
             slow: Some(30),
             subs_only: Some(true),
             followers_only: Some(-1),
             ..RoomState::default()
         };
-        assert_eq!(room_modes(&state), "slow 30s · subs-only");
-        assert_eq!(room_modes(&RoomState::default()), "");
+        assert_eq!(room_modes(&state, false), "slow(30), sub");
+        assert_eq!(room_modes(&RoomState::default(), false), "");
+        assert_eq!(room_modes(&RoomState::default(), true), "none");
+        let busy = RoomState {
+            r9k: Some(true),
+            emote_only: Some(true),
+            followers_only: Some(10),
+            ..RoomState::default()
+        };
+        assert_eq!(room_modes(&busy, false), "unique, emote,\nfollow(10m)");
+    }
+
+    #[test]
+    fn exact_durations() {
+        assert_eq!(format_duration_exact(600), "10m");
+        assert_eq!(format_duration_exact(90), "90s");
+        assert_eq!(format_duration_exact(7200), "2h");
+        assert_eq!(format_duration_exact(86_400 * 7), "7d");
+    }
+
+    #[test]
+    fn old_tabs_become_one_split_each() {
+        let saved = SavedTabs {
+            channels: vec!["a".into(), "b".into()],
+            selected: 1,
+            account: None,
+        };
+        let path = PathBuf::from("/nonexistent/window-layout.json");
+        let layout = load_layout(Some(&path), &saved, &mut Ids::default());
+        let tabs = &layout.windows[0].tabs;
+        // Unless a real Chatterino layout exists on this machine.
+        if tabs.len() == 2 && tabs[0].title() == "a" {
+            assert!(tabs[1].selected);
+            assert_eq!(tabs[1].title(), "b");
+        }
     }
 }

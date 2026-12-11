@@ -4,6 +4,7 @@
 //! can draw. It does no networking and no drawing, so it is easy to test.
 
 pub mod color;
+pub mod layout;
 pub mod live;
 mod message;
 pub mod recent_messages;
