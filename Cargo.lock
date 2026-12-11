@@ -693,15 +693,18 @@ dependencies = [
 name = "chatterino-app"
 version = "0.1.0"
 dependencies = [
+ "arboard",
  "chatterino-core",
  "chatterino-twitch",
  "chrono",
  "eframe",
  "keyring",
  "serde",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "webbrowser",
 ]
 
 [[package]]

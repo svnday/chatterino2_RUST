@@ -1,9 +1,7 @@
 use std::sync::mpsc::{Receiver, channel};
 
 use chatterino_core::{ChatState, Message, color};
-use chatterino_twitch::{
-    ClientConfig, ClientEvent, Credentials, RoomState, TokenInfo, TwitchClient,
-};
+use chatterino_twitch::{ClientConfig, ClientEvent, Credentials, RoomState, TwitchClient};
 use eframe::egui;
 use tokio::runtime::Handle;
 
@@ -21,14 +19,28 @@ struct SavedTabs {
     account: Option<String>,
 }
 
-/// State of the login dialog.
+/// Which tab of the login dialog is shown.
+#[derive(Default, PartialEq, Eq, Clone, Copy)]
+enum LoginTab {
+    #[default]
+    Basic,
+    Advanced,
+}
+
+/// State of the "Add new account" dialog, ported from
+/// `src/widgets/dialogs/LoginDialog.cpp`.
 #[derive(Default)]
 struct LoginDialog {
     open: bool,
-    token: String,
+    tab: LoginTab,
+    /// Set when the browser couldn't be opened, to show the link instead.
+    browser_failed: bool,
     error: Option<String>,
-    focused: bool,
-    pending: Option<Receiver<Result<TokenInfo, String>>>,
+    // Advanced tab fields.
+    username: String,
+    user_id: String,
+    client_id: String,
+    oauth_token: String,
 }
 
 pub struct ChatterinoApp {
@@ -102,57 +114,74 @@ impl ChatterinoApp {
         }
     }
 
-    fn start_login(&mut self) {
-        let token = chatterino_twitch::auth::clean_token(&self.login.token);
-        if token.is_empty() {
-            self.login.error = Some("Paste a token first.".to_owned());
-            return;
+    /// Stores the account and switches to it, like `logInWithCredentials`
+    /// in the C++ `LoginDialog.cpp`. Returns an error listing missing fields.
+    fn log_in_with_credentials(
+        &mut self,
+        user_id: &str,
+        username: &str,
+        client_id: &str,
+        oauth_token: &str,
+    ) -> Result<(), String> {
+        let missing: Vec<&str> = [
+            ("Missing user ID", user_id),
+            ("Missing username", username),
+            ("Missing Client ID", client_id),
+            ("Missing OAuth Token", oauth_token),
+        ]
+        .into_iter()
+        .filter(|(_, v)| v.trim().is_empty())
+        .map(|(msg, _)| msg)
+        .collect();
+        if !missing.is_empty() {
+            return Err(missing.join("\n"));
         }
-        let (tx, rx) = channel();
-        let ctx = self.ctx.clone();
-        self.runtime.spawn(async move {
-            let result = chatterino_twitch::validate_token(&token)
-                .await
-                .map_err(|e| e.to_string());
-            let _ = tx.send(result);
-            ctx.request_repaint();
-        });
-        self.login.error = None;
-        self.login.pending = Some(rx);
+        let account = Account {
+            login: username.trim().to_lowercase(),
+            user_id: user_id.trim().to_owned(),
+            client_id: client_id.trim().to_owned(),
+            token: chatterino_twitch::auth::clean_token(oauth_token),
+        };
+        accounts::save(&account).map_err(|err| {
+            format!("Could not save the account in the credential manager: {err}")
+        })?;
+        self.switch_account(Some(account));
+        Ok(())
     }
 
-    fn poll_login(&mut self) {
-        let Some(rx) = &self.login.pending else {
-            return;
-        };
-        let Ok(result) = rx.try_recv() else {
-            return;
-        };
-        self.login.pending = None;
-        let info = match result {
-            Ok(info) => info,
+    /// "Paste login info": reads the `oauth_token=...;client_id=...;...`
+    /// text copied from the login page, then clears the clipboard so the
+    /// credentials don't get pasted somewhere by accident.
+    fn paste_login_info(&mut self) {
+        let text = match arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
+            Ok(text) => text,
             Err(err) => {
-                self.login.error = Some(err);
+                self.login.error = Some(format!("Could not read the clipboard: {err}"));
                 return;
             }
         };
-        if !info.can_chat() {
-            self.login.error = Some(format!(
-                "This token is missing the {} scope(s), so it can't chat.",
-                info.missing_chat_scopes().join(" and ")
-            ));
-            return;
+        if let Ok(mut clipboard) = arboard::Clipboard::new() {
+            let _ = clipboard.set_text(String::new());
         }
-        let account = Account {
-            login: info.login,
-            token: chatterino_twitch::auth::clean_token(&self.login.token),
+        let info = match accounts::PastedLogin::parse(&text) {
+            Ok(info) => info,
+            Err(missing) => {
+                self.login.error = Some(format!(
+                    "The clipboard doesn't contain login info (missing {}). Log in in the browser and press the copy button on the page first.",
+                    missing.join(", ")
+                ));
+                return;
+            }
         };
-        if let Err(err) = accounts::save(&account) {
-            self.login.error = Some(format!("Logged in, but could not save the token: {err}"));
-        } else {
-            self.login = LoginDialog::default();
+        match self.log_in_with_credentials(
+            &info.user_id,
+            &info.username,
+            &info.client_id,
+            &info.oauth_token,
+        ) {
+            Ok(()) => self.login = LoginDialog::default(),
+            Err(err) => self.login.error = Some(err),
         }
-        self.switch_account(Some(account));
     }
 
     fn log_out(&mut self) {
@@ -167,56 +196,110 @@ impl ChatterinoApp {
             return;
         }
         let mut open = true;
-        let mut submit = false;
-        let busy = self.login.pending.is_some();
-        egui::Window::new("Log in to Twitch")
+        let mut close = false;
+        let mut paste = false;
+        let mut add_user = false;
+        egui::Window::new("Add new account")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
+            .min_width(300.0)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(&self.ctx, |ui| {
-                ui.set_max_width(320.0);
-                ui.label(
-                    "Paste a Twitch user access token with the chat:read and chat:edit scopes. \
-                     It's checked with Twitch and stored in your system's credential manager.",
-                );
-                ui.add_space(6.0);
-                let field = ui.add(
-                    egui::TextEdit::singleline(&mut self.login.token)
-                        .password(true)
-                        .hint_text("oauth token")
-                        .desired_width(f32::INFINITY),
-                );
-                // Focus the field when the dialog opens. The first frame of a
-                // window is a sizing pass, so wait until focus actually sticks.
-                if !self.login.focused {
-                    if field.has_focus() {
-                        self.login.focused = true;
-                    } else {
-                        field.request_focus();
-                    }
-                }
-                if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    submit = true;
-                }
-                ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(!busy, egui::Button::new("Log in")).clicked() {
-                        submit = true;
-                    }
-                    if busy {
-                        ui.spinner();
-                        ui.label("Checking token...");
-                    }
+                    ui.selectable_value(&mut self.login.tab, LoginTab::Basic, "Basic");
+                    ui.selectable_value(&mut self.login.tab, LoginTab::Advanced, "Advanced");
                 });
+                ui.separator();
+                match self.login.tab {
+                    LoginTab::Basic => {
+                        ui.horizontal(|ui| {
+                            if ui.button("Log in (Opens in browser)").clicked() {
+                                self.login.browser_failed =
+                                    webbrowser::open(accounts::LOGIN_PAGE).is_err();
+                            }
+                            if ui.button("Paste login info").clicked() {
+                                paste = true;
+                            }
+                        });
+                        if self.login.browser_failed {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("An error occurred while attempting to open");
+                                ui.hyperlink_to("the log in link", accounts::LOGIN_PAGE);
+                                ui.label("- open it manually in your browser and proceed from there.");
+                            });
+                        }
+                    }
+                    LoginTab::Advanced => {
+                        ui.label(
+                            "1. Fill in your username\n2. Fill in your user ID\n3. Fill in your client ID\n4. Fill in your OAuth token\n5. Press Add user",
+                        );
+                        egui::Grid::new("advanced_login").num_columns(2).show(ui, |ui| {
+                            ui.label("Username");
+                            ui.text_edit_singleline(&mut self.login.username);
+                            ui.end_row();
+                            ui.label("User ID");
+                            ui.text_edit_singleline(&mut self.login.user_id);
+                            ui.end_row();
+                            ui.label("Client ID");
+                            ui.text_edit_singleline(&mut self.login.client_id);
+                            ui.end_row();
+                            ui.label("OAuth token");
+                            ui.add(egui::TextEdit::singleline(&mut self.login.oauth_token).password(true));
+                            ui.end_row();
+                        });
+                        let complete = [
+                            &self.login.username,
+                            &self.login.user_id,
+                            &self.login.client_id,
+                            &self.login.oauth_token,
+                        ]
+                        .iter()
+                        .all(|f| !f.trim().is_empty());
+                        ui.horizontal(|ui| {
+                            if ui.add_enabled(complete, egui::Button::new("Add user")).clicked() {
+                                add_user = true;
+                            }
+                            if ui.button("Clear fields").clicked() {
+                                self.login.username.clear();
+                                self.login.user_id.clear();
+                                self.login.client_id.clear();
+                                self.login.oauth_token.clear();
+                            }
+                        });
+                    }
+                }
                 if let Some(err) = &self.login.error {
                     ui.colored_label(egui::Color32::from_rgb(0xFF, 0x6B, 0x6B), err);
                 }
+                ui.separator();
+                let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+                ui.allocate_ui_with_layout(
+                    row,
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        if ui.button("Close").clicked() {
+                            close = true;
+                        }
+                    },
+                );
             });
-        if submit && !busy {
-            self.start_login();
+        if paste {
+            self.paste_login_info();
         }
-        if !open {
+        if add_user {
+            let (user_id, username, client_id, token) = (
+                self.login.user_id.clone(),
+                self.login.username.clone(),
+                self.login.client_id.clone(),
+                self.login.oauth_token.clone(),
+            );
+            match self.log_in_with_credentials(&user_id, &username, &client_id, &token) {
+                Ok(()) => self.login = LoginDialog::default(),
+                Err(err) => self.login.error = Some(err),
+            }
+        }
+        if !open || close {
             self.login = LoginDialog::default();
         }
     }
@@ -225,7 +308,7 @@ impl ChatterinoApp {
         match self.account.clone() {
             Some(account) => {
                 ui.menu_button(&account.login, |ui| {
-                    if ui.button("Switch account...").clicked() {
+                    if ui.button("Add account...").clicked() {
                         self.login.open = true;
                     }
                     if ui.button("Log out").clicked() {
@@ -377,7 +460,6 @@ impl eframe::App for ChatterinoApp {
             }
             self.state.apply(&event);
         }
-        self.poll_login();
         self.login_window();
 
         egui::Panel::top("tabs").show(ui, |ui| self.tab_bar(ui));
