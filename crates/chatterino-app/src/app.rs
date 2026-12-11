@@ -110,6 +110,8 @@ pub struct ChatterinoApp {
     focused: Option<SplitId>,
     channel_dialog: Option<ChannelDialog>,
     dragging: Option<ResizeHandle>,
+    /// The Helix API as the current account (`getHelix()`).
+    helix: chatterino_helix::Helix,
 }
 
 impl ChatterinoApp {
@@ -129,6 +131,8 @@ impl ChatterinoApp {
 
         let (client, events) = start_client(&runtime, &cc.egui_ctx, account.as_ref());
         let http = chatterino_providers::http_client();
+        let helix = chatterino_helix::Helix::new(http.clone());
+        update_helix(&helix, account.as_ref());
         let images = ImageStore::new(runtime.clone(), http.clone(), cc.egui_ctx.clone());
         let mut emotes = EmoteLoader::new(runtime.clone(), http, cc.egui_ctx.clone());
         emotes.set_auth(account.as_ref().and_then(helix_auth));
@@ -179,6 +183,7 @@ impl ChatterinoApp {
             focused: None,
             channel_dialog: None,
             dragging: None,
+            helix,
         };
         app.sync_channels();
         app
@@ -190,6 +195,7 @@ impl ChatterinoApp {
         self.client = client;
         self.events = events;
         self.emotes.set_auth(account.as_ref().and_then(helix_auth));
+        update_helix(&self.helix, account.as_ref());
         self.account = account;
         self.state.connected = false;
         self.state.status = "Connecting...".to_owned();
@@ -1071,6 +1077,15 @@ fn write_atomically(path: &PathBuf, contents: &str) -> std::io::Result<()> {
 }
 
 /// Helix calls need the client ID the token was made for.
+/// `Helix::update` with the account's client ID and token; anonymous
+/// clears them.
+fn update_helix(helix: &chatterino_helix::Helix, account: Option<&Account>) {
+    match account {
+        Some(a) => helix.update(&a.client_id, &a.token),
+        None => helix.update("", ""),
+    }
+}
+
 fn helix_auth(account: &Account) -> Option<HelixAuth> {
     (!account.client_id.is_empty()).then(|| HelixAuth {
         client_id: account.client_id.clone(),
