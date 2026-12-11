@@ -11,7 +11,16 @@ repository = "https://github.com/svnday/chatterino2_RUST"
 
 [workspace.dependencies]
 chatterino-irc = { path = "crates/chatterino-irc" }
+chatterino-twitch = { path = "crates/chatterino-twitch" }
+fastrand = "2"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+# Pin rustls to the `ring` crypto provider; tokio-tungstenite enables none.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 thiserror = "2"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -1,0 +1,17 @@
+[package]
+name = "chatterino-cli"
+description = "Terminal tool that prints Twitch chat, for testing the Chatterino Rust core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+chatterino-twitch.workspace = true
+tokio = { workspace = true, features = ["io-std", "io-util", "signal"] }
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true
