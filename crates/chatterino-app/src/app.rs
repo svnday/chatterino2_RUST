@@ -1095,7 +1095,8 @@ impl ChatterinoApp {
                             let response = ui.selectable_label(tab.selected, tab.title());
                             // NotebookTab::dragEnterEvent: dragging a split
                             // over a tab opens it.
-                            if response.clicked() || (dragging_split && response.contains_pointer()) {
+                            if response.clicked() || (dragging_split && response.contains_pointer())
+                            {
                                 select = Some(i);
                             }
                             if response.middle_clicked() {
