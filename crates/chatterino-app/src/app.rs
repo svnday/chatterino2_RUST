@@ -322,6 +322,8 @@ pub struct ChatterinoApp {
     theme_reload: Option<AutoReload>,
     /// Shown after the app restarted itself from a crash.
     pub crash_dialog: Option<LastRunCrashDialog>,
+    /// The window title last sent to the OS.
+    title: String,
 }
 
 impl ChatterinoApp {
@@ -448,10 +450,11 @@ impl ChatterinoApp {
             themes: Vec::new(),
             theme_reload: None,
             crash_dialog: None,
+            title: String::new(),
         };
         app.command_items = commands::completion_items(&app.commands);
         app.load_theme();
-        app.load_fonts();
+        app.load_appearance();
         app.sync_channels();
         app
     }
@@ -475,8 +478,9 @@ impl ChatterinoApp {
         self.set_theme(Theme::load(&key, &self.themes));
     }
 
-    /// Installs the chat font and applies the `uiScale` zoom.
-    pub fn load_fonts(&mut self) {
+    /// Installs the chat font and applies the `uiScale` zoom and the
+    /// always-on-top setting.
+    pub fn load_appearance(&mut self) {
         let paths = Paths::new(None).ok();
         let settings_dir = paths.as_ref().map(|p| p.settings.as_path());
         let fonts = fonts::install(&self.ctx, font_settings(settings_dir));
@@ -487,6 +491,17 @@ impl ChatterinoApp {
             .map_or(1.0, |z| z as f32)
             .clamp(fonts::MIN_ZOOM, fonts::MAX_ZOOM);
         self.ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        // `BaseWindow::setTopMost` from `/appearance/windowAlwaysOnTop`.
+        let top_most = settings_dir
+            .and_then(|d| read_setting_value(d, "/appearance/windowAlwaysOnTop"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if top_most {
+            self.ctx
+                .send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                    egui::WindowLevel::AlwaysOnTop,
+                ));
+        }
         self.ctx.set_zoom_factor(zoom);
     }
 
@@ -1902,6 +1917,12 @@ impl eframe::App for ChatterinoApp {
                 ));
         }
         self.images.poll();
+        let title = window_title(self.account.as_ref().map(|a| a.login.as_str()));
+        if title != self.title {
+            self.ctx
+                .send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
         if let Some(zoom) = fonts::zoom_hotkeys(&self.ctx, self.ctx.zoom_factor()) {
             self.ctx.set_zoom_factor(zoom);
         }
@@ -2222,6 +2243,25 @@ fn moderation_options(settings: &Settings) -> chatterino_core::moderation::Moder
         )
         .unwrap_or(0),
     }
+}
+
+/// `Window::onAccountSelected`: `Version::fullVersion`, plus the account
+/// on Linux and macOS (Windows shows it in the custom title bar instead).
+fn window_title(login: Option<&str>) -> String {
+    let mut title = format!("Chatterino {}", env!("CARGO_PKG_VERSION"));
+    if cfg!(debug_assertions) {
+        title.push_str(" DEBUG");
+    }
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
+        match login {
+            None => title.push_str(" - not logged in"),
+            Some(login) => {
+                title.push_str(" - ");
+                title.push_str(login);
+            }
+        }
+    }
+    title
 }
 
 /// One string from `settings.json` by its C++ path (`/appearance/theme/name`).
