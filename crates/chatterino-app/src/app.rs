@@ -9,8 +9,10 @@ use chatterino_core::commands::Execution;
 use chatterino_core::layout::{
     Direction, Ids, Rect, ResizeHandle, Split, SplitId, SplitTree, Tab, Window, WindowLayout,
 };
+use chatterino_core::paths::Paths;
 use chatterino_core::send::{SendLimiter, SendRefused, prepare_message};
 use chatterino_core::{Channel, ChatState, MENTIONS_CHANNEL, Message, WHISPERS_CHANNEL};
+use chatterino_providers::cache::DiskCache;
 use chatterino_providers::twitch::HelixAuth;
 use chatterino_twitch::{
     ClientConfig, ClientEvent, Credentials, RoomState, TwitchClient, TwitchEvent,
@@ -25,6 +27,8 @@ use crate::images::ImageStore;
 use crate::settings_dialog::view::PageContext;
 use crate::settings_dialog::{Preference, SettingsDialog};
 use crate::split_input::{CompletionInput, InputAction, SplitInput};
+use crate::twitch_services::TwitchServices;
+use chatterino_core::split_header::{self, HeaderSettings};
 use chatterino_settings::{Settings, keys};
 use commands::{CommandContext, Commands};
 
@@ -134,6 +138,8 @@ pub struct ChatterinoApp {
     settings_dialog: SettingsDialog,
     /// The Helix API as the current account (`getHelix()`).
     helix: chatterino_helix::Helix,
+    /// Live status, message history and live emote updates.
+    services: TwitchServices,
 }
 
 impl ChatterinoApp {
@@ -155,8 +161,13 @@ impl ChatterinoApp {
         let http = chatterino_providers::http_client();
         let helix = chatterino_helix::Helix::new(http.clone());
         update_helix(&helix, account.as_ref());
-        let images = ImageStore::new(runtime.clone(), http.clone(), cc.egui_ctx.clone());
-        let mut emotes = EmoteLoader::new(runtime.clone(), http, cc.egui_ctx.clone());
+        let images = ImageStore::new(
+            runtime.clone(),
+            http.clone(),
+            cc.egui_ctx.clone(),
+            disk_cache(&runtime),
+        );
+        let mut emotes = EmoteLoader::new(runtime.clone(), http.clone(), cc.egui_ctx.clone());
         emotes.set_auth(account.as_ref().and_then(helix_auth));
         emotes.load_globals();
 
@@ -171,6 +182,14 @@ impl ChatterinoApp {
             }
             None => Settings::in_memory(),
         };
+        let mut services = TwitchServices::new(
+            runtime.clone(),
+            http.clone(),
+            helix.clone(),
+            cc.egui_ctx.clone(),
+            &settings,
+        );
+        services.set_user_id(account.as_ref().map_or("", |a| a.user_id.as_str()));
 
         let mut ids = Ids::default();
         let layout_path = settings_dir().map(|d| d.join(WINDOW_LAYOUT_FILENAME));
@@ -236,6 +255,7 @@ impl ChatterinoApp {
             settings,
             settings_dialog: SettingsDialog::default(),
             helix,
+            services,
         };
         app.command_items = commands::completion_items(&app.commands);
         app.sync_channels();
@@ -249,6 +269,8 @@ impl ChatterinoApp {
         self.events = events;
         self.emotes.set_auth(account.as_ref().and_then(helix_auth));
         update_helix(&self.helix, account.as_ref());
+        self.services
+            .set_user_id(account.as_ref().map_or("", |a| a.user_id.as_str()));
         self.account = account;
         self.state.connected = false;
         self.state.status = "Connecting...".to_owned();
@@ -975,9 +997,21 @@ impl ChatterinoApp {
         // the add-split button on the right.
         let header = egui::Rect::from_min_size(rect.min, vec2(rect.width(), HEADER_HEIGHT));
         let channel = channel_name.as_deref().and_then(|c| self.state.channel(c));
-        let title = channel
-            .map(|c| c.name.clone())
-            .unwrap_or_else(|| "<empty>".to_owned());
+        // SplitHeader::updateChannelText
+        let (title, tooltip) = channel.map_or_else(
+            || ("<empty>".to_owned(), String::new()),
+            |c| {
+                split_header::header_text(
+                    c,
+                    HeaderSettings {
+                        uptime: self.settings.get(&keys::HEADER_UPTIME),
+                        viewer_count: self.settings.get(&keys::HEADER_VIEWER_COUNT),
+                        game: self.settings.get(&keys::HEADER_GAME),
+                        stream_title: self.settings.get(&keys::HEADER_STREAM_TITLE),
+                    },
+                )
+            },
+        );
         let modes = channel
             .map(|c| room_modes(&c.room_state, self.has_mod_rights(c)))
             .unwrap_or_default();
@@ -997,6 +1031,14 @@ impl ChatterinoApp {
             FontId::proportional(13.0),
             ui.visuals().strong_text_color(),
         );
+        if !tooltip.is_empty() {
+            ui.interact(
+                header,
+                ui.scope_id().with(("split-title", id)),
+                egui::Sense::hover(),
+            )
+            .on_hover_text(&tooltip);
+        }
         let mut header_ui = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(header.shrink2(vec2(4.0, 2.0)))
@@ -1154,8 +1196,11 @@ impl eframe::App for ChatterinoApp {
             {
                 self.emotes.load_channel(&room.channel, room_id);
             }
+            self.services
+                .on_event(&event, &mut self.state, &self.settings);
             self.state.apply(&event);
         }
+        self.services.poll(&mut self.state);
         // MessageBuilder::triggerHighlights -> WindowManager::sendAlert:
         // flash the taskbar. Sounds come with the sound backend.
         if self.state.alerts.drain(..).any(|a| a.window_alert) {
@@ -1212,29 +1257,23 @@ impl eframe::App for ChatterinoApp {
     }
 }
 
-/// Where our settings live: `Settings` in our own data folder, like
-/// Chatterino's `Paths::settingsDirectory`. Named apart from a real
-/// Chatterino install (`Chatterino2` on Windows, `chatterino` elsewhere)
-/// so the two never overwrite each other.
+/// Where our settings live: `Paths::settingsDirectory` under our own
+/// data folder (`Chatterino2-Rust`), named apart from a real Chatterino
+/// install so the two never overwrite each other.
 fn settings_dir() -> Option<PathBuf> {
+    Paths::new(None).ok().map(|p| p.settings)
+}
+
+/// The folder the first Rust builds kept the layout in, before
+/// `chatterino_core::paths`; read once so tabs carry over.
+fn old_settings_dir() -> Option<PathBuf> {
     eframe::storage_dir("Chatterino Rust").map(|d| d.join("Settings"))
 }
 
 /// A real Chatterino install's `window-layout.json`, to bring its tabs
-/// over on first run (`Paths::rootAppDataDirectory`). Only read, never
-/// written.
+/// over on first run. Only read, never written.
 fn chatterino_layout_path() -> Option<PathBuf> {
-    let root = if cfg!(windows) {
-        std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("Chatterino2"))
-    } else if cfg!(target_os = "macos") {
-        std::env::home_dir().map(|h| h.join("Library/Application Support/chatterino"))
-    } else {
-        std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::home_dir().map(|h| h.join(".local/share")))
-            .map(|p| p.join("chatterino"))
-    };
-    root.map(|r| r.join("Settings").join(WINDOW_LAYOUT_FILENAME))
+    Paths::cpp_root().map(|r| r.join("Settings").join(WINDOW_LAYOUT_FILENAME))
 }
 
 /// Our layout file; else, on first run, a Chatterino install's; else the
@@ -1251,6 +1290,10 @@ fn load_layout(path: Option<&PathBuf>, saved: &SavedTabs, ids: &mut Ids) -> Wind
         }
     };
     if let Some(layout) = path.and_then(&mut read) {
+        return layout;
+    }
+    let old = old_settings_dir().map(|d| d.join(WINDOW_LAYOUT_FILENAME));
+    if let Some(layout) = old.as_ref().and_then(&mut read) {
         return layout;
     }
     if let Some(layout) = chatterino_layout_path().as_ref().and_then(read) {
@@ -1402,6 +1445,28 @@ fn completion_settings(settings: &Settings) -> chatterino_core::completion::Comp
         use_smart_emote_completion: settings.get(&keys::USE_SMART_EMOTE_COMPLETION),
         mention_users_with_comma: settings.get(&keys::MENTION_USERS_WITH_COMMA),
     }
+}
+
+/// The image cache under the app-data folder, reading the C++
+/// Chatterino's cache too. Old files are deleted a minute after start, as
+/// in `RunGui.cpp`.
+fn disk_cache(runtime: &Handle) -> DiskCache {
+    let dir = match Paths::new(None) {
+        Ok(paths) => paths.cache_directory(""),
+        Err(err) => {
+            tracing::warn!(%err, "no app data folder; caching in the temp folder");
+            std::env::temp_dir().join("chatterino-rust-cache")
+        }
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    let cpp = Paths::cpp_root().map(|root| root.join("Cache"));
+    let cache = DiskCache::new(dir, cpp);
+    let old = cache.clone();
+    runtime.spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        let _ = tokio::task::spawn_blocking(move || old.remove_old()).await;
+    });
+    cache
 }
 
 #[cfg(test)]

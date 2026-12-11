@@ -3,12 +3,30 @@ name: EventSub python test
 
 on:
   pull_request:
+    paths-ignore:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "PARITY.md"
+      - "RUST_ROADMAP.md"
+      - "docs/rust-port/**"
+      - ".github/workflows/rust.yml"
   workflow_dispatch:
   merge_group:
   push:
     branches:
       - master
       - main
+    paths-ignore:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "PARITY.md"
+      - "RUST_ROADMAP.md"
+      - "docs/rust-port/**"
+      - ".github/workflows/rust.yml"
 
 jobs:
   eventsub-test:

@@ -20,6 +20,7 @@ mod emotes;
 mod images;
 mod settings_dialog;
 mod split_input;
+mod twitch_services;
 
 fn main() -> eframe::Result {
     tracing_subscriber::fmt()

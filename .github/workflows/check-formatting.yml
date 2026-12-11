@@ -5,7 +5,25 @@ on:
   push:
     branches:
       - master
+    paths-ignore:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "PARITY.md"
+      - "RUST_ROADMAP.md"
+      - "docs/rust-port/**"
+      - ".github/workflows/rust.yml"
   pull_request:
+    paths-ignore:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "PARITY.md"
+      - "RUST_ROADMAP.md"
+      - "docs/rust-port/**"
+      - ".github/workflows/rust.yml"
   merge_group:
 
 concurrency:

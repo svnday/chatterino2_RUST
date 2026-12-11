@@ -12,8 +12,13 @@ pub mod ignores;
 pub mod input_history;
 pub mod layout;
 pub mod links;
+pub mod live;
+pub mod live_emotes;
 mod message;
+pub mod paths;
+pub mod recent_messages;
 pub mod send;
+pub mod split_header;
 pub mod words;
 
 use std::collections::VecDeque;
@@ -27,6 +32,9 @@ use ignores::{IgnoreParams, IgnoreSettings};
 
 pub use message::{Message, MessageKind, Rgb};
 pub use words::{EmoteSets, Word};
+
+/// The sequence number of a channel's first live message.
+const FIRST_SEQ: u64 = 1 << 40;
 
 /// How many messages a channel keeps. Chatterino's default.
 pub const DEFAULT_MESSAGE_LIMIT: usize = 1000;
@@ -148,8 +156,15 @@ pub struct Channel {
     pub global_emotes: EmoteSets,
     /// Recent chatters, for user completion (`ChannelChatters`).
     pub chatters: completion::ChatterSet,
-    /// Numbers messages so views can cache their layout.
+    /// Live status and display name, from Helix.
+    pub live: live::LiveState,
+    /// Recent-messages history bookkeeping.
+    pub history: recent_messages::HistoryState,
+    /// Numbers messages so views can cache their layout. Appended
+    /// messages count up from `FIRST_SEQ`; history added at the start
+    /// counts down from it, so the front always has the lowest number.
     next_seq: u64,
+    prev_seq: u64,
     limit: usize,
 }
 
@@ -175,7 +190,10 @@ impl Channel {
             emotes: EmoteSets::default(),
             global_emotes: EmoteSets::default(),
             chatters: completion::ChatterSet::default(),
-            next_seq: 0,
+            live: live::LiveState::default(),
+            history: recent_messages::HistoryState::default(),
+            next_seq: FIRST_SEQ,
+            prev_seq: FIRST_SEQ,
             limit: limit.max(1),
         }
     }
