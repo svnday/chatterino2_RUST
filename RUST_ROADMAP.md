@@ -7,27 +7,27 @@ root (`Cargo.toml`, `crates/`).
 
 ## Stack
 
-| Concern | Choice | Why |
-| --- | --- | --- |
-| GUI | [egui](https://github.com/emilk/egui) via `eframe` (wgpu backend) | Chatterino is mostly one large custom-drawn chat view; immediate mode makes that easy and builds on Windows with no C++ toolchain. |
-| Async runtime | `tokio` | Standard for networking; the GUI thread talks to it over channels. |
-| Twitch chat | IRC over WebSocket (`tokio-tungstenite` + `rustls`) to `irc-ws.chat.twitch.tv` | Same protocol Chatterino uses today. |
-| Twitch events / API | Helix REST (`reqwest`), EventSub WebSocket | Replaces PubSub, which Twitch has shut down. |
-| Emotes | BTTV, FFZ, 7TV REST + 7TV EventAPI; images decoded with `image` (GIF/WebP animation) | Same providers as Chatterino. |
-| Settings | `serde` + JSON, compatible import of Chatterino's `settings.json` where practical | Lets users bring their tabs and highlights over. |
-| Credentials | `keyring` (Windows Credential Manager, macOS Keychain, Secret Service) | Matches Chatterino's keychain use. |
-| Plugins | Lua via `mlua` | Chatterino's plugin system is Lua. |
-| Logging | `tracing` | |
+| Concern             | Choice                                                                               | Why                                                                                                                                |
+| ------------------- | ------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------- |
+| GUI                 | [egui](https://github.com/emilk/egui) via `eframe` (wgpu backend)                    | Chatterino is mostly one large custom-drawn chat view; immediate mode makes that easy and builds on Windows with no C++ toolchain. |
+| Async runtime       | `tokio`                                                                              | Standard for networking; the GUI thread talks to it over channels.                                                                 |
+| Twitch chat         | IRC over WebSocket (`tokio-tungstenite` + `rustls`) to `irc-ws.chat.twitch.tv`       | Same protocol Chatterino uses today.                                                                                               |
+| Twitch events / API | Helix REST (`reqwest`), EventSub WebSocket                                           | Replaces PubSub, which Twitch has shut down.                                                                                       |
+| Emotes              | BTTV, FFZ, 7TV REST + 7TV EventAPI; images decoded with `image` (GIF/WebP animation) | Same providers as Chatterino.                                                                                                      |
+| Settings            | `serde` + JSON, compatible import of Chatterino's `settings.json` where practical    | Lets users bring their tabs and highlights over.                                                                                   |
+| Credentials         | `keyring` (Windows Credential Manager, macOS Keychain, Secret Service)               | Matches Chatterino's keychain use.                                                                                                 |
+| Plugins             | Lua via `mlua`                                                                       | Chatterino's plugin system is Lua.                                                                                                 |
+| Logging             | `tracing`                                                                            |                                                                                                                                    |
 
 ## Workspace layout
 
-| Crate | Purpose | Status |
-| --- | --- | --- |
-| `chatterino-irc` | IRCv3 parsing/serialization, no networking | Done |
-| `chatterino-twitch` | Twitch IRC connection, typed chat events, reconnects | Phase 1 |
-| `chatterino-core` | Message model, channels, highlights, settings | Phase 2 |
-| `chatterino-providers` | Emote/badge providers (Twitch, BTTV, FFZ, 7TV), image cache | Phase 3 |
-| `chatterino-app` | The egui desktop app (`chatterino` binary) | Phase 2+ |
+| Crate                  | Purpose                                                     | Status   |
+| ---------------------- | ----------------------------------------------------------- | -------- |
+| `chatterino-irc`       | IRCv3 parsing/serialization, no networking                  | Done     |
+| `chatterino-twitch`    | Twitch IRC connection, typed chat events, reconnects        | Phase 1  |
+| `chatterino-core`      | Message model, channels, highlights, settings               | Phase 2  |
+| `chatterino-providers` | Emote/badge providers (Twitch, BTTV, FFZ, 7TV), image cache | Phase 3  |
+| `chatterino-app`       | The egui desktop app (`chatterino` binary)                  | Phase 2+ |
 
 ## Phases
 
