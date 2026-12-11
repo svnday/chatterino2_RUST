@@ -5,6 +5,11 @@ This repository is being rebuilt in Rust. The original C++/Qt source stays in
 then it will be removed. The Rust code lives in the Cargo workspace at the repo
 root (`Cargo.toml`, `crates/`).
 
+**This is a port, not a reimagining.** Every feature is built by first reading
+the C++ files that implement it and reproducing their behavior. `PARITY.md`
+inventories every C++ feature with its source files and Rust status, and
+each pull request lists the C++ files it was ported from.
+
 ## Stack
 
 | Concern             | Choice                                                                               | Why                                                                                                                                |
@@ -32,25 +37,37 @@ root (`Cargo.toml`, `crates/`).
 
 ## Phases
 
-1. **Foundation**: workspace, CI, IRC parser, Twitch IRC connection
-   (anonymous read, join/part, PING/PONG, reconnect with backoff), and a
-   small CLI that prints a channel's chat.
-2. **Minimum usable client**: egui window with tabs and one chat view per
-   tab, message layout with usernames, colors and badges, virtualized
-   scrolling, input box. Login with a Twitch token, sending messages.
-3. **Emotes and rich messages**: Twitch, BTTV, FFZ and 7TV emotes (animated),
-   emoji, badges, links, replies/threads, mentions, image cache on disk.
-4. **Chatterino layout**: splits within tabs, drag and drop, popups
-   (user card, emote picker, reply thread), search, settings window,
-   window layout persistence.
-5. **Moderation and live data**: EventSub (follows, raids, channel points,
-   AutoMod), mod actions and buttons, timeouts/bans display, live status,
-   chatter list, commands (`/ban`, `/timeout`, custom commands).
-6. **Power features**: highlights and ignores with regex, filters, logging to
-   disk, notifications, streamer mode, multiple accounts, Lua plugins,
-   importing Chatterino settings.
-7. **Release**: installers (Windows first), auto-update, retire the C++
-   source.
+Derived from the feature inventory in `PARITY.md`.
+
+1. **Foundation** ✅: workspace, CI, IRC parser, Twitch IRC connection,
+   chat CLI.
+2. **Core client parity** (in progress): login dialog ✅; tabs that hold
+   split containers with the C++ `window-layout.json` format; separate
+   read and write connections so your own messages arrive from Twitch;
+   C++ color normalization, default colors and timestamp format; full
+   `IrcMessageHandler` behavior; recent messages on join; send rate
+   limits; settings storage using the C++ setting keys; a virtualized,
+   smooth-scrolling chat view.
+3. **Rich messages**: image loading and disk cache with animation; Twitch,
+   BTTV, FFZ and 7TV emotes with live updates; emoji; all badge
+   providers; links, link previews and thumbnails; mentions; cheers;
+   text selection, copy and the message context menu; tooltips.
+4. **Chatterino UI**: split header and its menus, select-channel dialog
+   with the special channels (whispers, mentions, live, AutoMod), user
+   card, reply threads, whispers, emote popup, tab completion, themes
+   (Dark, Light, Black, White, custom), fonts, the settings dialog with
+   the General and Accounts pages.
+5. **Twitch platform**: Helix client, EventSub, PubSub, live status,
+   moderation buttons and all built-in commands, chatter list, pinned
+   messages, channel points, shared chat, followed channels window.
+6. **Power features**: highlights, ignores, filter language, nicknames
+   and user notes, custom commands, hotkeys, search, chat logs,
+   notifications and sounds, streamer mode, Streamlink and custom
+   players, spell check, image upload, similar-message hiding, overlay
+   window, quick switcher, pronouns.
+7. **Plugins and release**: Lua plugins with the `c2` API, browser
+   extension, updates, crash handler, command-line arguments, importing
+   C++ settings, installers (Windows first), and retiring the C++ source.
 
 Each phase ships as a series of small reviewable pull requests.
 
