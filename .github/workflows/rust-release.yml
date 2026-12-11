@@ -1,0 +1,76 @@
+name: Rust release
+
+# Windows builds of the Rust rebuild: an installer and a portable zip.
+# Every push to master uploads them as workflow artifacts (nightly); a
+# `rust-v*` tag also publishes a GitHub release.
+
+on:
+  push:
+    branches: [master]
+    tags: ["rust-v*"]
+    paths:
+      [
+        "Cargo.toml",
+        "Cargo.lock",
+        "crates/**",
+        "resources/**",
+        "rust-toolchain.toml",
+        ".CI/*rust*",
+        ".github/workflows/rust-release.yml",
+      ]
+  pull_request:
+    paths: [".CI/*rust*", ".github/workflows/rust-release.yml"]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    env:
+      # No vc_redist needed: link the C runtime into the exe.
+      RUSTFLAGS: -C target-feature=+crt-static
+      CHATTERINO_WINDOWS_RESOURCES: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # tags, for build-rust-installer.ps1
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+      - run: cargo build --release -p chatterino-app
+      - name: Stage files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force ChatterinoRust | Out-Null
+          Copy-Item target/release/chatterino.exe ChatterinoRust/
+          Copy-Item LICENSE ChatterinoRust/LICENSE.txt
+      - name: Install Inno Setup
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ISCC -ErrorAction SilentlyContinue)) {
+            choco install innosetup --no-progress -y
+            "C:\Program Files (x86)\Inno Setup 6" >> $Env:GITHUB_PATH
+          }
+      - name: Build installer and portable zip
+        id: package
+        shell: pwsh
+        run: .CI/build-rust-installer.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chatterino-rust-windows-x64
+          path: |
+            ${{ steps.package.outputs.BASE_NAME }}.Installer.exe
+            ${{ steps.package.outputs.BASE_NAME }}.Portable.zip
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/rust-v')
+        uses: softprops/action-gh-release@v2
+        with:
+          prerelease: true
+          files: |
+            ${{ steps.package.outputs.BASE_NAME }}.Installer.exe
+            ${{ steps.package.outputs.BASE_NAME }}.Portable.zip
