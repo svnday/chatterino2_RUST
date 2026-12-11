@@ -3,6 +3,15 @@ name: clang-tidy
 
 on:
   pull_request:
+    paths-ignore:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "PARITY.md"
+      - "RUST_ROADMAP.md"
+      - "docs/rust-port/**"
+      - ".github/workflows/rust.yml"
 
 concurrency:
   group: clang-tidy-${{ github.ref }}
