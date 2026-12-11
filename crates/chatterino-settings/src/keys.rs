@@ -1,0 +1,553 @@
+//! Every setting of `singletons/Settings.hpp`, with the same path and
+//! default as C++, plus the few settings other C++ classes own (theme,
+//! current account).
+//!
+//! Names are the C++ member names in upper snake case
+//! (`showTimestamps` → `SHOW_TIMESTAMPS`). Settings holding lists of
+//! records (highlights, ignores, filters, ...) are only listed as paths at
+//! the bottom; the features that own them read them with
+//! [`Settings::get_serde`](crate::Settings::get_serde).
+
+use crate::Setting;
+use crate::enums::*;
+use crate::value::{Size, TimeoutButton};
+
+/// `DEFAULT_FONT_FAMILY` in `Settings.hpp`.
+#[cfg(target_os = "windows")]
+pub const DEFAULT_FONT_FAMILY: &str = "Segoe UI";
+#[cfg(target_os = "macos")]
+pub const DEFAULT_FONT_FAMILY: &str = "Helvetica Neue";
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+pub const DEFAULT_FONT_FAMILY: &str = "Arial";
+
+/// `DEFAULT_FONT_SIZE` in `Settings.hpp`.
+#[cfg(target_os = "windows")]
+pub const DEFAULT_FONT_SIZE: i32 = 10;
+#[cfg(target_os = "macos")]
+pub const DEFAULT_FONT_SIZE: i32 = 16;
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+pub const DEFAULT_FONT_SIZE: i32 = 11;
+
+fn default_timeout_buttons() -> Vec<TimeoutButton> {
+    [
+        ("s", 1),
+        ("s", 30),
+        ("m", 1),
+        ("m", 5),
+        ("m", 30),
+        ("h", 1),
+        ("d", 1),
+        ("w", 1),
+    ]
+    .into_iter()
+    .map(|(unit, amount)| TimeoutButton {
+        unit: unit.to_owned(),
+        amount,
+    })
+    .collect()
+}
+
+macro_rules! settings {
+    ($($(#[$meta:meta])* $name:ident: $ty:ty = $path:literal, $default:expr;)+) => {
+        $(
+            $(#[$meta])*
+            pub const $name: Setting<$ty> = Setting::new($path, || $default);
+        )+
+
+        /// The path of every typed setting, for tests and the debug
+        /// settings dump.
+        pub const ALL_PATHS: &[&str] = &[$($path),+];
+    };
+}
+
+settings! {
+    /// C++ `uiScale`.
+    UI_SCALE: f32 = "/appearance/uiScale2", 1.0;
+    /// C++ `windowTopMost`.
+    WINDOW_TOP_MOST: bool = "/appearance/windowAlwaysOnTop", false;
+    /// C++ `showTimestamps`.
+    SHOW_TIMESTAMPS: bool = "/appearance/messages/showTimestamps", true;
+    /// C++ `showHeaderTimestamps`.
+    SHOW_HEADER_TIMESTAMPS: bool = "/appearance/messages/header/showTimestamps", false;
+    /// C++ `showAnnouncementHeader`.
+    SHOW_ANNOUNCEMENT_HEADER: bool = "/appearance/messages/announcements/showHeader", true;
+    /// C++ `showSubscriptionHeader`.
+    SHOW_SUBSCRIPTION_HEADER: bool = "/appearance/messages/subscriptions/showHeader", true;
+    /// C++ `showWatchStreakHeader`.
+    SHOW_WATCH_STREAK_HEADER: bool = "/appearance/messages/watchstreaks/showHeader", true;
+    /// C++ `animationsWhenFocused`.
+    ANIMATIONS_WHEN_FOCUSED: bool = "/appearance/enableAnimationsWhenFocused", false;
+    /// C++ `hideMessageTimestampsWhenLive`.
+    HIDE_MESSAGE_TIMESTAMPS_WHEN_LIVE: bool = "/appearance/messages/hideMessageTimestampsWhenLive", false;
+    /// C++ `timestampFormat`.
+    TIMESTAMP_FORMAT: String = "/appearance/messages/timestampFormat", "h:mm".to_owned();
+    /// C++ `showLastMessageIndicator`.
+    SHOW_LAST_MESSAGE_INDICATOR: bool = "/appearance/messages/showLastMessageIndicator", false;
+    /// C++ `lastMessagePattern`.
+    LAST_MESSAGE_PATTERN: LastMessageLineStyle = "/appearance/messages/lastMessagePattern", LastMessageLineStyle::Solid;
+    /// C++ `lastMessageColor`.
+    LAST_MESSAGE_COLOR: String = "/appearance/messages/lastMessageColor", "#7f2026".to_owned();
+    /// C++ `showEmptyInput`.
+    SHOW_EMPTY_INPUT: bool = "/appearance/showEmptyInputBox", true;
+    /// C++ `showMessageLength`.
+    SHOW_MESSAGE_LENGTH: bool = "/appearance/messages/showMessageLength", false;
+    /// C++ `showSendWaitTimer`.
+    SHOW_SEND_WAIT_TIMER: bool = "/appearance/messages/showSendWaitTimer", false;
+    /// C++ `messageOverflow`.
+    MESSAGE_OVERFLOW: MessageOverflow = "/appearance/messages/messageOverflow", MessageOverflow::Highlight;
+    /// C++ `wrapAsciiArt`.
+    WRAP_ASCII_ART: bool = "/appearance/messages/wrapAsciiArt", false;
+    /// C++ `showTwitchGifs`.
+    SHOW_TWITCH_GIFS: bool = "/appearance/messages/showTwitchGifs", true;
+    /// C++ `twitchGifScale`.
+    TWITCH_GIF_SCALE: f32 = "/appearance/messages/twitchGifScale", 1.0;
+    /// C++ `separateMessages`.
+    SEPARATE_MESSAGES: bool = "/appearance/messages/separateMessages", false;
+    /// C++ `fadeMessageHistory`.
+    FADE_MESSAGE_HISTORY: bool = "/appearance/messages/fadeMessageHistory", true;
+    /// C++ `hideModerated`.
+    HIDE_MODERATED: bool = "/appearance/messages/hideModerated", false;
+    /// C++ `hideModerationActions`.
+    HIDE_MODERATION_ACTIONS: bool = "/appearance/messages/hideModerationActions", false;
+    /// C++ `hideDeletionActions`.
+    HIDE_DELETION_ACTIONS: bool = "/appearance/messages/hideDeletionActions", false;
+    /// C++ `colorizeNicknames`.
+    COLORIZE_NICKNAMES: bool = "/appearance/messages/colorizeNicknames", true;
+    /// C++ `usernameDisplayMode`.
+    USERNAME_DISPLAY_MODE: UsernameDisplayMode = "/appearance/messages/usernameDisplayMode", UsernameDisplayMode::UsernameAndLocalizedName;
+    /// C++ `tabDirection`.
+    TAB_DIRECTION: NotebookTabLocation = "/appearance/tabDirection", NotebookTabLocation::Top;
+    /// C++ `tabVisibility`.
+    TAB_VISIBILITY: NotebookTabVisibility = "/appearance/tabVisibility", NotebookTabVisibility::AllTabs;
+    /// C++ `growWrappedNotebookLines`.
+    GROW_WRAPPED_NOTEBOOK_LINES: bool = "/appearance/growWrappedNotebookLines", false;
+    /// C++ `chatFontFamily`.
+    CHAT_FONT_FAMILY: String = "/appearance/currentFontFamily", DEFAULT_FONT_FAMILY.to_owned();
+    /// C++ `chatFontSize`.
+    CHAT_FONT_SIZE: i32 = "/appearance/currentFontSize", DEFAULT_FONT_SIZE;
+    /// C++ `chatFontWeight`.
+    CHAT_FONT_WEIGHT: i32 = "/appearance/currentFontWeight", 400;
+    /// C++ `hideReplyContext`.
+    HIDE_REPLY_CONTEXT: bool = "/appearance/hideReplyContext", false;
+    /// C++ `showReplyButton`.
+    SHOW_REPLY_BUTTON: bool = "/appearance/showReplyButton", false;
+    /// C++ `stripReplyMention`.
+    STRIP_REPLY_MENTION: bool = "/appearance/stripReplyMention", true;
+    /// C++ `collpseMessagesMinLines`.
+    COLLPSE_MESSAGES_MIN_LINES: i32 = "/appearance/messages/collapseMessagesMinLines", 0;
+    /// C++ `alternateMessages`.
+    ALTERNATE_MESSAGES: bool = "/appearance/messages/alternateMessageBackground", false;
+    /// C++ `boldScale`.
+    BOLD_SCALE: f32 = "/appearance/boldScale", 63.0;
+    /// C++ `showTabCloseButton`.
+    SHOW_TAB_CLOSE_BUTTON: bool = "/appearance/showTabCloseButton", true;
+    /// C++ `showTabLive`.
+    SHOW_TAB_LIVE: bool = "/appearance/showTabLiveButton", true;
+    /// C++ `tabStyle`.
+    TAB_STYLE: TabStyle = "/appearance/tabStyle", TabStyle::Normal;
+    /// C++ `hidePreferencesButton`.
+    HIDE_PREFERENCES_BUTTON: bool = "/appearance/hidePreferencesButton", false;
+    /// C++ `hideUserButton`.
+    HIDE_USER_BUTTON: bool = "/appearance/hideUserButton", false;
+    /// C++ `enableSmoothScrolling`.
+    ENABLE_SMOOTH_SCROLLING: bool = "/appearance/smoothScrolling", true;
+    /// C++ `enableSmoothScrollingNewMessages`.
+    ENABLE_SMOOTH_SCROLLING_NEW_MESSAGES: bool = "/appearance/smoothScrollingNewMessages", false;
+    /// C++ `boldUsernames`.
+    BOLD_USERNAMES: bool = "/appearance/messages/boldUsernames", true;
+    /// C++ `colorUsernames`.
+    COLOR_USERNAMES: bool = "/appearance/messages/colorUsernames", true;
+    /// C++ `findAllUsernames`.
+    FIND_ALL_USERNAMES: bool = "/appearance/messages/findAllUsernames", false;
+    /// C++ `headerViewerCount`.
+    HEADER_VIEWER_COUNT: bool = "/appearance/splitheader/showViewerCount", false;
+    /// C++ `headerStreamTitle`.
+    HEADER_STREAM_TITLE: bool = "/appearance/splitheader/showTitle", false;
+    /// C++ `headerGame`.
+    HEADER_GAME: bool = "/appearance/splitheader/showGame", false;
+    /// C++ `headerUptime`.
+    HEADER_UPTIME: bool = "/appearance/splitheader/showUptime", false;
+    /// C++ `customThemeMultiplier`.
+    CUSTOM_THEME_MULTIPLIER: f32 = "/appearance/customThemeMultiplier", -0.5;
+    /// C++ `overlayScaleFactor`.
+    OVERLAY_SCALE_FACTOR: f32 = "/appearance/overlay/scaleFactor", 1.0;
+    /// C++ `overlayBackgroundOpacity`.
+    OVERLAY_BACKGROUND_OPACITY: i32 = "/appearance/overlay/backgroundOpacity", 50;
+    /// C++ `enableOverlayShadow`.
+    ENABLE_OVERLAY_SHADOW: bool = "/appearance/overlay/shadow", true;
+    /// C++ `overlayShadowOpacity`.
+    OVERLAY_SHADOW_OPACITY: i32 = "/appearance/overlay/shadowOpacity", 255;
+    /// C++ `overlayShadowColor`.
+    OVERLAY_SHADOW_COLOR: String = "/appearance/overlay/shadowColor", "#000".to_owned();
+    /// C++ `overlayShadowOffsetX`.
+    OVERLAY_SHADOW_OFFSET_X: i32 = "/appearance/overlay/shadowOffsetX", 2;
+    /// C++ `overlayShadowOffsetY`.
+    OVERLAY_SHADOW_OFFSET_Y: i32 = "/appearance/overlay/shadowOffsetY", 2;
+    /// C++ `overlayShadowRadius`.
+    OVERLAY_SHADOW_RADIUS: i32 = "/appearance/overlay/shadowRadius", 8;
+    /// C++ `showBadgesGlobalAuthority`.
+    SHOW_BADGES_GLOBAL_AUTHORITY: bool = "/appearance/badges/GlobalAuthority", true;
+    /// C++ `showBadgesPredictions`.
+    SHOW_BADGES_PREDICTIONS: bool = "/appearance/badges/predictions", true;
+    /// C++ `showBadgesChannelAuthority`.
+    SHOW_BADGES_CHANNEL_AUTHORITY: bool = "/appearance/badges/ChannelAuthority", true;
+    /// C++ `showBadgesSubscription`.
+    SHOW_BADGES_SUBSCRIPTION: bool = "/appearance/badges/subscription", true;
+    /// C++ `showBadgesVanity`.
+    SHOW_BADGES_VANITY: bool = "/appearance/badges/vanity", true;
+    /// C++ `showBadgesChatterino`.
+    SHOW_BADGES_CHATTERINO: bool = "/appearance/badges/chatterino", true;
+    /// C++ `showBadgesFfz`.
+    SHOW_BADGES_FFZ: bool = "/appearance/badges/ffz", true;
+    /// C++ `useCustomFfzModeratorBadges`.
+    USE_CUSTOM_FFZ_MODERATOR_BADGES: bool = "/appearance/badges/useCustomFfzModeratorBadges", true;
+    /// C++ `useCustomFfzVipBadges`.
+    USE_CUSTOM_FFZ_VIP_BADGES: bool = "/appearance/badges/useCustomFfzVipBadges", true;
+    /// C++ `showBadgesBttv`.
+    SHOW_BADGES_BTTV: bool = "/appearance/badges/bttv", true;
+    /// C++ `showBadgesSevenTV`.
+    SHOW_BADGES_SEVEN_TV: bool = "/appearance/badges/seventv", true;
+    /// C++ `lastPopupSize`.
+    LAST_POPUP_SIZE: Size = "/appearance/lastPopup/size", Size { width: 300, height: 500 };
+    /// C++ `hideScrollbarThumb`.
+    HIDE_SCROLLBAR_THUMB: bool = "/appearance/scrollbar/hideThumb", false;
+    /// C++ `hideScrollbarHighlights`.
+    HIDE_SCROLLBAR_HIGHLIGHTS: bool = "/appearance/scrollbar/hideHighlights", false;
+    /// C++ `pulseTextInputOnSelfMessage`.
+    PULSE_TEXT_INPUT_ON_SELF_MESSAGE: bool = "/appearance/pulseTextInputOnSelfMessage", false;
+    /// C++ `alwaysShowPinnedMessage`.
+    ALWAYS_SHOW_PINNED_MESSAGE: bool = "/behaviour/alwaysShowPinnedMessage", false;
+    /// C++ `allowDuplicateMessages`.
+    ALLOW_DUPLICATE_MESSAGES: bool = "/behaviour/allowDuplicateMessages", true;
+    /// C++ `mentionUsersWithAt`.
+    MENTION_USERS_WITH_AT: bool = "/behaviour/mentionUsersWithAt", false;
+    /// C++ `showJoins`.
+    SHOW_JOINS: bool = "/behaviour/showJoins", false;
+    /// C++ `showParts`.
+    SHOW_PARTS: bool = "/behaviour/showParts", false;
+    /// C++ `mouseScrollMultiplier`.
+    MOUSE_SCROLL_MULTIPLIER: f32 = "/behaviour/mouseScrollMultiplier", 1.0;
+    /// C++ `autoCloseUserPopup`.
+    AUTO_CLOSE_USER_POPUP: bool = "/behaviour/autoCloseUserPopup", true;
+    /// C++ `autoCloseThreadPopup`.
+    AUTO_CLOSE_THREAD_POPUP: bool = "/behaviour/autoCloseThreadPopup", false;
+    /// C++ `searchEnabled`.
+    SEARCH_ENABLED: bool = "/behaviour/search/enabled", false;
+    /// C++ `searchEngineUrl`.
+    SEARCH_ENGINE_URL: String = "/behaviour/search/engineUrl", String::new();
+    /// C++ `searchEngineName`.
+    SEARCH_ENGINE_NAME: String = "/behaviour/search/engineName", String::new();
+    /// C++ `searchIncognito`.
+    SEARCH_INCOGNITO: bool = "/behaviour/search/incognito", false;
+    /// C++ `usernameRightClickBehavior`.
+    USERNAME_RIGHT_CLICK_BEHAVIOR: UsernameRightClickBehavior = "/behaviour/usernameRightClickBehavior", UsernameRightClickBehavior::Mention;
+    /// C++ `usernameRightClickModifierBehavior`.
+    USERNAME_RIGHT_CLICK_MODIFIER_BEHAVIOR: UsernameRightClickBehavior = "/behaviour/usernameRightClickBehaviorWithModifier", UsernameRightClickBehavior::Reply;
+    /// C++ `usernameRightClickModifier`.
+    USERNAME_RIGHT_CLICK_MODIFIER: KeyboardModifier = "/behaviour/usernameRightClickModifier", KeyboardModifier::Shift;
+    /// C++ `autoSubToParticipatedThreads`.
+    AUTO_SUB_TO_PARTICIPATED_THREADS: bool = "/behaviour/autoSubToParticipatedThreads", true;
+    /// C++ `deletedMessageLengthLimit`.
+    DELETED_MESSAGE_LENGTH_LIMIT: i32 = "/behaviour/deletedMessageLengthLimit", 50;
+    /// C++ `onlyFetchChattersForSmallerStreamers`.
+    ONLY_FETCH_CHATTERS_FOR_SMALLER_STREAMERS: bool = "/behaviour/autocompletion/onlyFetchChattersForSmallerStreamers", true;
+    /// C++ `smallStreamerLimit`.
+    SMALL_STREAMER_LIMIT: i32 = "/behaviour/autocompletion/smallStreamerLimit", 1000;
+    /// C++ `prefixOnlyEmoteCompletion`.
+    PREFIX_ONLY_EMOTE_COMPLETION: bool = "/behaviour/autocompletion/prefixOnlyCompletion", true;
+    /// C++ `userCompletionOnlyWithAt`.
+    USER_COMPLETION_ONLY_WITH_AT: bool = "/behaviour/autocompletion/userCompletionOnlyWithAt", false;
+    /// C++ `emoteCompletionWithColon`.
+    EMOTE_COMPLETION_WITH_COLON: bool = "/behaviour/autocompletion/emoteCompletionWithColon", true;
+    /// C++ `showUsernameCompletionMenu`.
+    SHOW_USERNAME_COMPLETION_MENU: bool = "/behaviour/autocompletion/showUsernameCompletionMenu", true;
+    /// C++ `alwaysIncludeBroadcasterInUserCompletions`.
+    ALWAYS_INCLUDE_BROADCASTER_IN_USER_COMPLETIONS: bool = "/behaviour/autocompletion/alwaysIncludeBroadcasterInUserCompletions", true;
+    /// C++ `useSmartEmoteCompletion`.
+    USE_SMART_EMOTE_COMPLETION: bool = "/experiments/useSmartEmoteCompletion", false;
+    /// C++ `enableSpellChecking`.
+    ENABLE_SPELL_CHECKING: bool = "/behaviour/spellChecking/enabled", false;
+    /// C++ `spellCheckingDefaultDictionary`.
+    SPELL_CHECKING_DEFAULT_DICTIONARY: String = "/behaviour/spellChecking/defaultDictionary", String::new();
+    /// C++ `nSpellCheckingSuggestions`.
+    N_SPELL_CHECKING_SUGGESTIONS: i32 = "/behaviour/spellChecking/suggestions/count", -1;
+    /// C++ `pauseOnHoverDuration`.
+    PAUSE_ON_HOVER_DURATION: f32 = "/behaviour/pauseOnHoverDuration", 0.0;
+    /// C++ `pauseChatModifier`.
+    PAUSE_CHAT_MODIFIER: KeyboardModifier = "/behaviour/pauseChatModifier", KeyboardModifier::None;
+    /// C++ `autorun`.
+    AUTORUN: bool = "/behaviour/autorun", false;
+    /// C++ `mentionUsersWithComma`.
+    MENTION_USERS_WITH_COMMA: bool = "/behaviour/mentionUsersWithComma", true;
+    /// C++ `disableTabRenamingOnClick`.
+    DISABLE_TAB_RENAMING_ON_CLICK: bool = "/behaviour/disableTabRenamingOnClick", false;
+    /// C++ `sharedChatSessionRefreshInterval`.
+    SHARED_CHAT_SESSION_REFRESH_INTERVAL: i32 = "/behaviour/sharedChatSessionRefreshInterval", 60;
+    /// C++ `sharedChatAlwaysShowBadge`.
+    SHARED_CHAT_ALWAYS_SHOW_BADGE: bool = "/behaviour/sharedChatAlwaysShowBadge", true;
+    /// C++ `scaleEmotesByLineHeight`.
+    SCALE_EMOTES_BY_LINE_HEIGHT: bool = "/emotes/scaleEmotesByLineHeight", false;
+    /// C++ `enableEmoteImages`.
+    ENABLE_EMOTE_IMAGES: bool = "/emotes/enableEmoteImages", true;
+    /// C++ `animateEmotes`.
+    ANIMATE_EMOTES: bool = "/emotes/enableGifAnimations", true;
+    /// C++ `enableZeroWidthEmotes`.
+    ENABLE_ZERO_WIDTH_EMOTES: bool = "/emotes/enableZeroWidthEmotes", true;
+    /// C++ `emoteScale`.
+    EMOTE_SCALE: f32 = "/emotes/scale", 1.0;
+    /// C++ `gigantifiedEmoteScale`.
+    GIGANTIFIED_EMOTE_SCALE: f32 = "/emotes/gigantifiedScale", 4.0;
+    /// C++ `emoteTooltipScale`.
+    EMOTE_TOOLTIP_SCALE: EmoteTooltipScale = "/emotes/tooltipScale", EmoteTooltipScale::Medium;
+    /// C++ `showUnlistedSevenTVEmotes`.
+    SHOW_UNLISTED_SEVEN_TV_EMOTES: bool = "/emotes/showUnlistedSevenTVEmotes", false;
+    /// C++ `emojiSet`.
+    EMOJI_SET: EmojiStyle = "/emotes/emojiSet", EmojiStyle::Twitter;
+    /// C++ `stackBits`.
+    STACK_BITS: bool = "/emotes/stackBits", false;
+    /// C++ `removeSpacesBetweenEmotes`.
+    REMOVE_SPACES_BETWEEN_EMOTES: bool = "/emotes/removeSpacesBetweenEmotes", false;
+    /// C++ `enableBTTVGlobalEmotes`.
+    ENABLE_BTTV_GLOBAL_EMOTES: bool = "/emotes/bttv/global", true;
+    /// C++ `enableBTTVChannelEmotes`.
+    ENABLE_BTTV_CHANNEL_EMOTES: bool = "/emotes/bttv/channel", true;
+    /// C++ `enableBTTVLiveUpdates`.
+    ENABLE_BTTV_LIVE_UPDATES: bool = "/emotes/bttv/liveupdates", true;
+    /// C++ `sendBTTVActivity`.
+    SEND_BTTV_ACTIVITY: bool = "/emotes/bttv/sendActivity", true;
+    /// C++ `enableFFZGlobalEmotes`.
+    ENABLE_FFZ_GLOBAL_EMOTES: bool = "/emotes/ffz/global", true;
+    /// C++ `enableFFZChannelEmotes`.
+    ENABLE_FFZ_CHANNEL_EMOTES: bool = "/emotes/ffz/channel", true;
+    /// C++ `enableSevenTVGlobalEmotes`.
+    ENABLE_SEVEN_TV_GLOBAL_EMOTES: bool = "/emotes/seventv/global", true;
+    /// C++ `enableSevenTVChannelEmotes`.
+    ENABLE_SEVEN_TV_CHANNEL_EMOTES: bool = "/emotes/seventv/channel", true;
+    /// C++ `enableSevenTVEventAPI`.
+    ENABLE_SEVEN_TV_EVENT_API: bool = "/emotes/seventv/eventapi", true;
+    /// C++ `sendSevenTVActivity`.
+    SEND_SEVEN_TV_ACTIVITY: bool = "/emotes/seventv/sendActivity", true;
+    /// C++ `favouriteEmotes`.
+    FAVOURITE_EMOTES: Vec<String> = "/emotes/favouriteEmotes", Vec::new();
+    /// C++ `favouriteEmojis`.
+    FAVOURITE_EMOJIS: Vec<String> = "/emotes/favouriteEmojis", Vec::new();
+    /// C++ `linksDoubleClickOnly`.
+    LINKS_DOUBLE_CLICK_ONLY: bool = "/links/doubleClickToOpen", false;
+    /// C++ `linkInfoTooltip`.
+    LINK_INFO_TOOLTIP: bool = "/links/linkInfoTooltip", false;
+    /// C++ `thumbnailSize`.
+    THUMBNAIL_SIZE: i32 = "/appearance/thumbnailSize", 0;
+    /// C++ `thumbnailSizeStream`.
+    THUMBNAIL_SIZE_STREAM: i32 = "/appearance/thumbnailSizeStream", 2;
+    /// C++ `unshortLinks`.
+    UNSHORT_LINKS: bool = "/links/unshortLinks", false;
+    /// C++ `lowercaseDomains`.
+    LOWERCASE_DOMAINS: bool = "/links/linkLowercase", true;
+    /// C++ `enableStreamerMode`.
+    ENABLE_STREAMER_MODE: StreamerModeSetting = "/streamerMode/enabled", StreamerModeSetting::DetectStreamingSoftware;
+    /// C++ `streamerModeHideUsercardAvatars`.
+    STREAMER_MODE_HIDE_USERCARD_AVATARS: bool = "/streamerMode/hideUsercardAvatars", true;
+    /// C++ `streamerModeHideLinkThumbnails`.
+    STREAMER_MODE_HIDE_LINK_THUMBNAILS: bool = "/streamerMode/hideLinkThumbnails", true;
+    /// C++ `streamerModeHideViewerCountAndDuration`.
+    STREAMER_MODE_HIDE_VIEWER_COUNT_AND_DURATION: bool = "/streamerMode/hideViewerCountAndDuration", false;
+    /// C++ `streamerModeHideModActions`.
+    STREAMER_MODE_HIDE_MOD_ACTIONS: bool = "/streamerMode/hideModActions", true;
+    /// C++ `streamerModeHideRestrictedUsers`.
+    STREAMER_MODE_HIDE_RESTRICTED_USERS: bool = "/streamerMode/hideRestrictedUsers", true;
+    /// C++ `streamerModeMuteMentions`.
+    STREAMER_MODE_MUTE_MENTIONS: bool = "/streamerMode/muteMentions", true;
+    /// C++ `streamerModeSuppressLiveNotifications`.
+    STREAMER_MODE_SUPPRESS_LIVE_NOTIFICATIONS: bool = "/streamerMode/supressLiveNotifications", false;
+    /// C++ `streamerModeSuppressInlineWhispers`.
+    STREAMER_MODE_SUPPRESS_INLINE_WHISPERS: bool = "/streamerMode/suppressInlineWhispers", true;
+    /// C++ `streamerModeHideBlockedTermText`.
+    STREAMER_MODE_HIDE_BLOCKED_TERM_TEXT: bool = "/streamerMode/hideBlockedTermText", true;
+    /// C++ `streamerModeHideUserNotes`.
+    STREAMER_MODE_HIDE_USER_NOTES: bool = "/streamerMode/hideUserNotes", true;
+    /// C++ `enableTwitchBlockedUsers`.
+    ENABLE_TWITCH_BLOCKED_USERS: bool = "/ignore/enableTwitchBlockedUsers", true;
+    /// C++ `showBlockedUsersMessages`.
+    SHOW_BLOCKED_USERS_MESSAGES: i32 = "/ignore/showBlockedUsers", 0;
+    /// C++ `timeoutAction`.
+    TIMEOUT_ACTION: String = "/moderation/timeoutAction", "Disable".to_owned();
+    /// C++ `timeoutStackStyle`.
+    TIMEOUT_STACK_STYLE: TimeoutStackStyle = "/moderation/timeoutStackStyle", TimeoutStackStyle::DontStackBeyondUserMessage;
+    /// C++ `showBlockedTermAutomodMessages`.
+    SHOW_BLOCKED_TERM_AUTOMOD_MESSAGES: ShowModerationState = "/moderation/showBlockedTermAutomodMessages", ShowModerationState::Always;
+    /// C++ `longAlerts`.
+    LONG_ALERTS: bool = "/highlighting/alerts", false;
+    /// C++ `highlightMentions`.
+    HIGHLIGHT_MENTIONS: bool = "/highlighting/mentions", true;
+    /// C++ `excludeUserMessagesFromFilter`.
+    EXCLUDE_USER_MESSAGES_FROM_FILTER: bool = "/filtering/excludeUserMessages", false;
+    /// C++ `enableLogging`.
+    ENABLE_LOGGING: bool = "/logging/enabled", false;
+    /// C++ `onlyLogListedChannels`.
+    ONLY_LOG_LISTED_CHANNELS: bool = "/logging/onlyLogListedChannels", false;
+    /// C++ `separatelyStoreStreamLogs`.
+    SEPARATELY_STORE_STREAM_LOGS: bool = "/logging/separatelyStoreStreamLogs", false;
+    /// C++ `logTimestampFormat`.
+    LOG_TIMESTAMP_FORMAT: String = "/logging/logTimestampFormat", "hh:mm:ss".to_owned();
+    /// C++ `tryUseTwitchTimestamps`.
+    TRY_USE_TWITCH_TIMESTAMPS: bool = "/logging/tryUseTwitchTimestamps", false;
+    /// C++ `logPath`.
+    LOG_PATH: String = "/logging/path", String::new();
+    /// C++ `highlightAlwaysPlaySound`.
+    HIGHLIGHT_ALWAYS_PLAY_SOUND: bool = "/highlighting/alwaysPlaySound", false;
+    /// C++ `inlineWhispers`.
+    INLINE_WHISPERS: bool = "/whispers/enableInlineWhispers", true;
+    /// C++ `notificationFlashTaskbar`.
+    NOTIFICATION_FLASH_TASKBAR: bool = "/notifications/enableFlashTaskbar", false;
+    /// C++ `notificationPlaySound`.
+    NOTIFICATION_PLAY_SOUND: bool = "/notifications/enablePlaySound", false;
+    /// C++ `notificationCustomSound`.
+    NOTIFICATION_CUSTOM_SOUND: bool = "/notifications/customPlaySound", false;
+    /// C++ `notificationPathSound`.
+    NOTIFICATION_PATH_SOUND: String = "/notifications/highlightSoundPath", "qrc:/sounds/ping3.wav".to_owned();
+    /// C++ `notificationOnAnyChannel`.
+    NOTIFICATION_ON_ANY_CHANNEL: bool = "/notifications/onAnyChannel", false;
+    /// C++ `suppressInitialLiveNotification`.
+    SUPPRESS_INITIAL_LIVE_NOTIFICATION: bool = "/notifications/suppressInitialLive", false;
+    /// C++ `notificationToast`.
+    NOTIFICATION_TOAST: bool = "/notifications/enableToast", false;
+    /// C++ `openFromToast`.
+    OPEN_FROM_TOAST: ToastReaction = "/notifications/openFromToast", ToastReaction::OpenInBrowser;
+    /// C++ `streamlinkUseCustomPath`.
+    STREAMLINK_USE_CUSTOM_PATH: bool = "/external/streamlink/useCustomPath", false;
+    /// C++ `streamlinkPath`.
+    STREAMLINK_PATH: String = "/external/streamlink/customPath", String::new();
+    /// C++ `preferredQuality`.
+    PREFERRED_QUALITY: StreamLinkPreferredQuality = "/external/streamlink/quality", StreamLinkPreferredQuality::Choose;
+    /// C++ `streamlinkOpts`.
+    STREAMLINK_OPTS: String = "/external/streamlink/options", String::new();
+    /// C++ `customURIScheme`.
+    CUSTOM_URI_SCHEME: String = "/external/urischeme", String::new();
+    /// C++ `imageUploaderEnabled`.
+    IMAGE_UPLOADER_ENABLED: bool = "/external/imageUploader/enabled", false;
+    /// C++ `imageUploaderUrl`.
+    IMAGE_UPLOADER_URL: String = "/external/imageUploader/url", String::new();
+    /// C++ `imageUploaderFormField`.
+    IMAGE_UPLOADER_FORM_FIELD: String = "/external/imageUploader/formField", String::new();
+    /// C++ `imageUploaderHeaders`.
+    IMAGE_UPLOADER_HEADERS: String = "/external/imageUploader/headers", String::new();
+    /// C++ `imageUploaderLink`.
+    IMAGE_UPLOADER_LINK: String = "/external/imageUploader/link", String::new();
+    /// C++ `imageUploaderDeletionLink`.
+    IMAGE_UPLOADER_DELETION_LINK: String = "/external/imageUploader/deletionLink", String::new();
+    /// C++ `betaUpdates`.
+    BETA_UPDATES: bool = "/misc/beta", false;
+    /// C++ `startUpNotification`.
+    START_UP_NOTIFICATION: i32 = "/misc/startUpNotification", 0;
+    /// C++ `currentVersion`.
+    CURRENT_VERSION: String = "/misc/currentVersion", String::new();
+    /// C++ `overlayKnowledgeLevel`.
+    OVERLAY_KNOWLEDGE_LEVEL: i32 = "/misc/overlayKnowledgeLevel", 0;
+    /// C++ `loadTwitchMessageHistoryOnConnect`.
+    LOAD_TWITCH_MESSAGE_HISTORY_ON_CONNECT: bool = "/misc/twitch/loadMessageHistoryOnConnect", true;
+    /// C++ `messageHistoryUrl`.
+    MESSAGE_HISTORY_URL: String = "/misc/twitch/messageHistoryUrl", String::new();
+    /// C++ `twitchMessageHistoryLimit`.
+    TWITCH_MESSAGE_HISTORY_LIMIT: i32 = "/misc/twitch/messageHistoryLimit", 800;
+    /// C++ `scrollbackSplitLimit`.
+    SCROLLBACK_SPLIT_LIMIT: i32 = "/misc/scrollback/splitLimit", 1000;
+    /// C++ `scrollbackUsercardLimit`.
+    SCROLLBACK_USERCARD_LIMIT: i32 = "/misc/scrollback/usercardLimit", 1000;
+    /// C++ `chatSendProtocol`.
+    CHAT_SEND_PROTOCOL: ChatSendProtocol = "/misc/chatSendProtocol", ChatSendProtocol::Default;
+    /// C++ `openLinksIncognito`.
+    OPEN_LINKS_INCOGNITO: bool = "/misc/openLinksIncognito", false;
+    /// C++ `openStreamsIncognito`.
+    OPEN_STREAMS_INCOGNITO: bool = "/misc/openStreamsIncognito", true;
+    /// C++ `emotesTooltipPreview`.
+    EMOTES_TOOLTIP_PREVIEW: ThumbnailPreviewMode = "/misc/emotesTooltipPreview", ThumbnailPreviewMode::AlwaysShow;
+    /// C++ `cachePath`.
+    CACHE_PATH: String = "/cache/path", String::new();
+    /// C++ `attachExtensionToAnyProcess`.
+    ATTACH_EXTENSION_TO_ANY_PROCESS: bool = "/misc/attachExtensionToAnyProcess", false;
+    /// C++ `askOnImageUpload`.
+    ASK_ON_IMAGE_UPLOAD: bool = "/misc/askOnImageUpload", true;
+    /// C++ `informOnTabVisibilityToggle`.
+    INFORM_ON_TAB_VISIBILITY_TOGGLE: bool = "/misc/askOnTabVisibilityToggle", true;
+    /// C++ `lockNotebookLayout`.
+    LOCK_NOTEBOOK_LAYOUT: bool = "/misc/lockNotebookLayout", false;
+    /// C++ `showPronouns`.
+    SHOW_PRONOUNS: bool = "/misc/showPronouns", false;
+    /// C++ `showTitleInLiveMessage`.
+    SHOW_TITLE_IN_LIVE_MESSAGE: bool = "/extraChannels/live/showTitle", false;
+    /// C++ `showSendButton`.
+    SHOW_SEND_BUTTON: bool = "/ui/showSendButton", false;
+    /// C++ `enabled`.
+    PLUGIN_REPL_ENABLED: bool = "/plugins/repl/enabled", false;
+    /// C++ `fontFamily`.
+    PLUGIN_REPL_FONT_FAMILY: String = "/plugins/repl/fontFamily", String::new();
+    /// C++ `fontStyle`.
+    PLUGIN_REPL_FONT_STYLE: String = "/plugins/repl/fontStyle", "Regular".to_owned();
+    /// C++ `fontSize`.
+    PLUGIN_REPL_FONT_SIZE: i32 = "/plugins/repl/fontSize", 10;
+    /// C++ `similarityEnabled`.
+    SIMILARITY_ENABLED: bool = "/similarity/similarityEnabled", false;
+    /// C++ `colorSimilarDisabled`.
+    COLOR_SIMILAR_DISABLED: bool = "/similarity/colorSimilarDisabled", true;
+    /// C++ `hideSimilar`.
+    HIDE_SIMILAR: bool = "/similarity/hideSimilar", false;
+    /// C++ `hideSimilarBySameUser`.
+    HIDE_SIMILAR_BY_SAME_USER: bool = "/similarity/hideSimilarBySameUser", true;
+    /// C++ `hideSimilarMyself`.
+    HIDE_SIMILAR_MYSELF: bool = "/similarity/hideSimilarMyself", false;
+    /// C++ `shownSimilarTriggerHighlights`.
+    SHOWN_SIMILAR_TRIGGER_HIGHLIGHTS: bool = "/similarity/shownSimilarTriggerHighlights", false;
+    /// C++ `similarityPercentage`.
+    SIMILARITY_PERCENTAGE: f32 = "/similarity/similarityPercentage", 0.9;
+    /// C++ `hideSimilarMaxDelay`.
+    HIDE_SIMILAR_MAX_DELAY: i32 = "/similarity/hideSimilarMaxDelay", 5;
+    /// C++ `hideSimilarMaxMessagesToCheck`.
+    HIDE_SIMILAR_MAX_MESSAGES_TO_CHECK: i32 = "/similarity/hideSimilarMaxMessagesToCheck", 3;
+    /// C++ `timeoutButtons`.
+    TIMEOUT_BUTTONS: Vec<TimeoutButton> = "/timeouts/timeoutButtons", default_timeout_buttons();
+    /// C++ `pluginsEnabled`.
+    PLUGINS_ENABLED: bool = "/plugins/supportEnabled", false;
+    /// C++ `enabledPlugins`.
+    ENABLED_PLUGINS: Vec<String> = "/plugins/enabledPlugins", Vec::new();
+    /// C++ `soundBackend`.
+    SOUND_BACKEND: SoundBackend = "/sound/backend", SoundBackend::Miniaudio;
+    /// C++ `soundMiniaudioKeepEngineAlive`.
+    SOUND_MINIAUDIO_KEEP_ENGINE_ALIVE: bool = "/sound/miniaudio/keepEngineAlive", false;
+    /// C++ `additionalExtensionIDs`.
+    ADDITIONAL_EXTENSION_IDS: String = "/misc/additionalExtensionIDs", String::new();
+    /// C++ `customNativeMessagingManifestPath`.
+    CUSTOM_NATIVE_MESSAGING_MANIFEST_PATH: String = "/misc/extension/customManifestPath", String::new();
+    /// C++ `customNativeMessagingManifestFormat`.
+    CUSTOM_NATIVE_MESSAGING_MANIFEST_FORMAT: BrowserManifestFormat = "/misc/extension/customManifestFormat", BrowserManifestFormat::Chrome;
+    /// C++ `mutedChannelsSetting`.
+    MUTED_CHANNELS: Vec<String> = "/pings/muted", Vec::new();
+    /// C++ `settingsVersion`.
+    SETTINGS_VERSION: i32 = "/misc/settingsVersion", 0;
+    // Settings that live outside `Settings.hpp`.
+
+    /// `createShortcutForToasts`, set in the `Settings` constructor: on
+    /// unless Chatterino runs portable or externally packaged.
+    CREATE_SHORTCUT_FOR_TOASTS: bool = "/notifications/createShortcutForToasts", true;
+    /// `Theme::themeName` (`singletons/Theme.hpp`).
+    THEME_NAME: String = "/appearance/theme/name", "Dark".to_owned();
+    /// `Theme::lightSystemThemeName`.
+    LIGHT_SYSTEM_THEME_NAME: String = "/appearance/theme/lightSystem", "Light".to_owned();
+    /// `Theme::darkSystemThemeName`.
+    DARK_SYSTEM_THEME_NAME: String = "/appearance/theme/darkSystem", "Dark".to_owned();
+    /// `TwitchAccountManager::currentUsername`: the login name of the
+    /// current account, empty for anonymous.
+    CURRENT_ACCOUNT: String = "/accounts/current", String::new();
+}
+
+/// C++ `ChatterinoSetting<std::vector<HighlightBlacklistUser>>`.
+pub const BLACKLISTED_USERS: &str = "/highlighting/blacklist";
+/// C++ `ChatterinoSetting<std::vector<IgnorePhrase>>`.
+pub const IGNORED_MESSAGES: &str = "/ignore/phrases";
+/// C++ `ChatterinoSetting<std::vector<FilterRecordPtr>>`.
+pub const FILTER_RECORDS: &str = "/filtering/filters";
+/// C++ `ChatterinoSetting<std::vector<Nickname>>`.
+pub const NICKNAMES: &str = "/nicknames";
+/// C++ `ChatterinoSetting<std::vector<ModerationAction>>`.
+pub const MODERATION_ACTIONS: &str = "/moderation/actions";
+/// C++ `ChatterinoSetting<std::vector<ChannelLog>>`.
+pub const LOGGED_CHANNELS: &str = "/logging/channels";
