@@ -1,0 +1,691 @@
+//! The Twitch Helix API client.
+//!
+//! Ported from `src/providers/twitch/api/Helix.cpp`, `Helix.hpp` and
+//! `HelixEnums.hpp`. Each C++ method with success and failure callbacks is
+//! an `async fn` here that returns `Result<T, Error>`. The C++ per-endpoint
+//! error enums (`HelixBanUserError`, `HelixGetChattersError`, ...) are
+//! folded into one [`ErrorKind`]; each method documents the kinds it can
+//! return, and maps HTTP statuses and Twitch messages to them exactly like
+//! its C++ counterpart.
+//!
+//! [`Helix`] is a cheap handle: clone it into tasks freely. Like the C++
+//! singleton, it holds the current account's client ID and token, which
+//! [`Helix::update`] replaces when the account changes.
+
+mod error;
+mod models;
+
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use reqwest::Method;
+use serde::de::DeserializeOwned;
+
+pub use error::{Error, ErrorKind};
+pub use models::*;
+
+/// Helix requests time out after 5 seconds, like `Helix::makeRequest`.
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+/// `NUM_CHATTERS_TO_FETCH`: chatters asked for per page.
+const NUM_CHATTERS_TO_FETCH: usize = 1000;
+/// `NUM_MODERATORS_TO_FETCH_PER_REQUEST`.
+const NUM_MODERATORS_TO_FETCH_PER_REQUEST: usize = 100;
+
+const BASE_URL: &str = "https://api.twitch.tv/helix/";
+
+#[derive(Default)]
+struct Credentials {
+    client_id: String,
+    oauth_token: String,
+}
+
+/// A handle to the Helix API, like the C++ `IHelix`/`getHelix()`.
+#[derive(Clone)]
+pub struct Helix {
+    http: reqwest::Client,
+    base_url: Arc<str>,
+    credentials: Arc<RwLock<Credentials>>,
+}
+
+impl std::fmt::Debug for Helix {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Helix")
+            .field("base_url", &self.base_url)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a request returned: the HTTP status and body.
+struct Response {
+    status: u16,
+    body: String,
+}
+
+impl Response {
+    fn json<T: DeserializeOwned>(&self) -> Result<T, Error> {
+        serde_json::from_str(&self.body).map_err(|err| Error {
+            kind: ErrorKind::Unknown,
+            status: Some(self.status),
+            message: format!("Bad JSON response: {err}"),
+        })
+    }
+}
+
+/// A failed request before it is mapped to an endpoint's error kinds:
+/// `status` is `None` when no HTTP response came back.
+#[derive(Debug)]
+struct Failure {
+    status: Option<u16>,
+    /// Twitch's `message`, or the network error when there is no status.
+    message: String,
+}
+
+impl Failure {
+    /// Maps the failure with `classify(status, message)`; a failure without
+    /// a status is always `Unknown` with the network error, as in C++.
+    fn into_error(self, classify: impl FnOnce(u16, &str) -> ErrorKind) -> Error {
+        let kind = match self.status {
+            Some(status) => classify(status, &self.message),
+            None => ErrorKind::Unknown,
+        };
+        Error {
+            kind,
+            status: self.status,
+            message: self.message,
+        }
+    }
+}
+
+fn starts_with_ci(text: &str, prefix: &str) -> bool {
+    text.len() >= prefix.len()
+        && text.is_char_boundary(prefix.len())
+        && text[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+/// The error kinds shared by endpoints that only tell "Missing scope" and
+/// forward everything else: 400 and 401 forward, 403 is not authorized.
+fn classify_scope_or_forward(status: u16, message: &str) -> ErrorKind {
+    match status {
+        400 => ErrorKind::Forwarded,
+        401 if starts_with_ci(message, "Missing scope") => ErrorKind::UserMissingScope,
+        401 => ErrorKind::Forwarded,
+        403 => ErrorKind::UserNotAuthorized,
+        429 => ErrorKind::Ratelimited,
+        _ => ErrorKind::Unknown,
+    }
+}
+
+impl Helix {
+    /// A client for the real Helix API (or `CHATTERINO_MIRROR`'s copy of
+    /// it), with no account yet.
+    pub fn new(http: reqwest::Client) -> Self {
+        Self::with_base_url(http, &chatterino_providers::resolve_url(BASE_URL))
+    }
+
+    /// A client for a Helix-compatible server at `base_url`, for tests.
+    pub fn with_base_url(http: reqwest::Client, base_url: &str) -> Self {
+        let mut base = base_url.to_owned();
+        if !base.ends_with('/') {
+            base.push('/');
+        }
+        Self {
+            http,
+            base_url: base.into(),
+            credentials: Arc::default(),
+        }
+    }
+
+    /// Sets the account requests are made as (`Helix::update`). An `oauth:`
+    /// prefix on the token is ignored.
+    pub fn update(&self, client_id: &str, oauth_token: &str) {
+        let mut creds = self.credentials.write().unwrap_or_else(|e| e.into_inner());
+        creds.client_id = client_id.to_owned();
+        creds.oauth_token = oauth_token.trim().trim_start_matches("oauth:").to_owned();
+    }
+
+    /// Whether a token is set; most endpoints need one.
+    pub fn has_credentials(&self) -> bool {
+        let creds = self.credentials.read().unwrap_or_else(|e| e.into_inner());
+        !creds.oauth_token.is_empty()
+    }
+
+    /// `Helix::makeRequest`: the URL, a 5 second timeout and the account's
+    /// `Client-ID` and bearer token.
+    fn request(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> reqwest::RequestBuilder {
+        debug_assert!(!path.starts_with('/'));
+        let (client_id, token) = {
+            let creds = self.credentials.read().unwrap_or_else(|e| e.into_inner());
+            if creds.client_id.is_empty() {
+                tracing::debug!("Helix request {path} without a client ID");
+            }
+            if creds.oauth_token.is_empty() {
+                tracing::debug!("Helix request {path} without an OAuth token");
+            }
+            (creds.client_id.clone(), creds.oauth_token.clone())
+        };
+        let url = format!("{}{path}", self.base_url);
+        let mut builder = self
+            .http
+            .request(method, url)
+            .timeout(TIMEOUT)
+            .header("Accept", "application/json")
+            .header("Client-ID", client_id)
+            .header("Authorization", format!("Bearer {token}"));
+        if !query.is_empty() {
+            builder = builder.query(query);
+        }
+        builder
+    }
+
+    /// Sends a request; a 2xx status is success, anything else a
+    /// [`Failure`] carrying Twitch's `message`.
+    async fn send(&self, builder: reqwest::RequestBuilder) -> Result<Response, Failure> {
+        let response = builder.send().await.map_err(|err| Failure {
+            status: None,
+            message: err.to_string(),
+        })?;
+        let status = response.status().as_u16();
+        let body = response.text().await.map_err(|err| Failure {
+            status: Some(status),
+            message: err.to_string(),
+        })?;
+        if (200..300).contains(&status) {
+            return Ok(Response { status, body });
+        }
+        let message = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v.get("message")?.as_str().map(str::to_owned))
+            .unwrap_or_default();
+        Err(Failure {
+            status: Some(status),
+            message,
+        })
+    }
+
+    async fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<Response, Failure> {
+        self.send(self.request(Method::GET, path, query)).await
+    }
+
+    // ---------------------------------------------------------------- users
+
+    /// `Helix::fetchUsers`: users by ID and/or login.
+    /// <https://dev.twitch.tv/docs/api/reference#get-users>
+    pub async fn fetch_users(&self, ids: &[&str], logins: &[&str]) -> Result<Vec<User>, Error> {
+        let query: Vec<_> = ids
+            .iter()
+            .map(|id| ("id", *id))
+            .chain(logins.iter().map(|login| ("login", *login)))
+            .collect();
+        let response = self
+            .get("users", &query)
+            .await
+            .map_err(|f| f.into_error(|_, _| ErrorKind::Unknown))?;
+        Ok(response.json::<Data<User>>()?.data)
+    }
+
+    /// `Helix::getUserByName`. A user that doesn't exist is an `Unknown`
+    /// error, as the C++ calls its failure callback.
+    pub async fn get_user_by_name(&self, login: &str) -> Result<User, Error> {
+        first_or_not_found(self.fetch_users(&[], &[login]).await?)
+    }
+
+    /// `Helix::getUserById`.
+    pub async fn get_user_by_id(&self, id: &str) -> Result<User, Error> {
+        first_or_not_found(self.fetch_users(&[id], &[]).await?)
+    }
+
+    /// `Helix::getChannelFollowers`: the follower count, and when `user_id`
+    /// is given, whether and since when that user follows.
+    /// <https://dev.twitch.tv/docs/api/reference/#get-channel-followers>
+    ///
+    /// Errors forward Twitch's message (`Forwarded`), or "Unknown error".
+    pub async fn get_channel_followers(
+        &self,
+        broadcaster_id: &str,
+        user_id: Option<&str>,
+    ) -> Result<ChannelFollowers, Error> {
+        debug_assert!(!broadcaster_id.is_empty());
+        let mut query = vec![("broadcaster_id", broadcaster_id)];
+        if let Some(user) = user_id.filter(|u| !u.is_empty()) {
+            query.push(("user_id", user));
+        }
+        let response = self.get("channels/followers", &query).await.map_err(|f| {
+            let mut err = f.into_error(|_, _| ErrorKind::Forwarded);
+            if err.message.is_empty() {
+                err.kind = ErrorKind::Unknown;
+                err.message = "Unknown error".to_owned();
+            }
+            err
+        })?;
+        let page: FollowersPage = response.json()?;
+        Ok(ChannelFollowers {
+            total: page.total,
+            specified_follower: user_id
+                .filter(|u| !u.is_empty())
+                .and_then(|_| page.data.into_iter().next()),
+        })
+    }
+
+    // -------------------------------------------------------------- streams
+
+    /// `Helix::fetchStreams`: the live streams among these users. A 401 is
+    /// `UserNotAuthorized`, which the app treats as an expired login, like
+    /// the C++ `loginExpired` signal.
+    /// <https://dev.twitch.tv/docs/api/reference#get-streams>
+    pub async fn fetch_streams(
+        &self,
+        user_ids: &[&str],
+        user_logins: &[&str],
+    ) -> Result<Vec<Stream>, Error> {
+        let query: Vec<_> = user_ids
+            .iter()
+            .map(|id| ("user_id", *id))
+            .chain(user_logins.iter().map(|login| ("user_login", *login)))
+            .collect();
+        let response = self
+            .get("streams", &query)
+            .await
+            .map_err(|f| f.into_error(login_expired_or_unknown))?;
+        Ok(response.json::<Data<Stream>>()?.data)
+    }
+
+    /// `Helix::getStreamById`: `Some` if the user is live.
+    pub async fn get_stream_by_id(&self, user_id: &str) -> Result<Option<Stream>, Error> {
+        Ok(self
+            .fetch_streams(&[user_id], &[])
+            .await?
+            .into_iter()
+            .next())
+    }
+
+    /// `Helix::getStreamByName`: `Some` if the user is live.
+    pub async fn get_stream_by_name(&self, login: &str) -> Result<Option<Stream>, Error> {
+        Ok(self.fetch_streams(&[], &[login]).await?.into_iter().next())
+    }
+
+    // ---------------------------------------------------------------- games
+
+    /// `Helix::fetchGames`: games (categories) by ID and/or name.
+    /// <https://dev.twitch.tv/docs/api/reference#get-games>
+    pub async fn fetch_games(&self, ids: &[&str], names: &[&str]) -> Result<Vec<Game>, Error> {
+        debug_assert!(ids.len() + names.len() > 0);
+        let query: Vec<_> = ids
+            .iter()
+            .map(|id| ("id", *id))
+            .chain(names.iter().map(|name| ("name", *name)))
+            .collect();
+        let response = self
+            .get("games", &query)
+            .await
+            .map_err(|f| f.into_error(|_, _| ErrorKind::Unknown))?;
+        Ok(response.json::<Data<Game>>()?.data)
+    }
+
+    /// `Helix::searchGames`.
+    /// <https://dev.twitch.tv/docs/api/reference#search-categories>
+    pub async fn search_games(&self, query: &str) -> Result<Vec<Game>, Error> {
+        let response = self
+            .get("search/categories", &[("query", query)])
+            .await
+            .map_err(|f| f.into_error(|_, _| ErrorKind::Unknown))?;
+        Ok(response.json::<Data<Game>>()?.data)
+    }
+
+    /// `Helix::getGameById`.
+    pub async fn get_game_by_id(&self, id: &str) -> Result<Game, Error> {
+        first_or_not_found(self.fetch_games(&[id], &[]).await?)
+    }
+
+    // ------------------------------------------------------------- channels
+
+    /// `Helix::fetchChannels`: channel information (title, game, language).
+    /// <https://dev.twitch.tv/docs/api/reference#get-channel-information>
+    pub async fn fetch_channels(
+        &self,
+        broadcaster_ids: &[&str],
+    ) -> Result<Vec<ChannelInfo>, Error> {
+        let query: Vec<_> = broadcaster_ids
+            .iter()
+            .map(|id| ("broadcaster_id", *id))
+            .collect();
+        let response = self
+            .get("channels", &query)
+            .await
+            .map_err(|f| f.into_error(login_expired_or_unknown))?;
+        Ok(response.json::<Data<ChannelInfo>>()?.data)
+    }
+
+    /// `Helix::getChannel`.
+    pub async fn get_channel(&self, broadcaster_id: &str) -> Result<ChannelInfo, Error> {
+        let response = self
+            .get("channels", &[("broadcaster_id", broadcaster_id)])
+            .await
+            .map_err(|f| f.into_error(|_, _| ErrorKind::Unknown))?;
+        first_or_not_found(response.json::<Data<ChannelInfo>>()?.data)
+    }
+
+    // ----------------------------------------------------- chatters and mods
+
+    /// `Helix::getChatters`: follows the cursor until `max_chatters` logins
+    /// are collected or there are no more pages.
+    /// <https://dev.twitch.tv/docs/api/reference#get-chatters>
+    ///
+    /// Errors: `UserMissingScope`, `UserNotAuthorized`, `Forwarded`, `Unknown`.
+    pub async fn get_chatters(
+        &self,
+        broadcaster_id: &str,
+        moderator_id: &str,
+        max_chatters: usize,
+    ) -> Result<Chatters, Error> {
+        let mut result = Chatters::default();
+        let first = NUM_CHATTERS_TO_FETCH.to_string();
+        let mut cursor = String::new();
+        loop {
+            let mut query = vec![
+                ("broadcaster_id", broadcaster_id),
+                ("moderator_id", moderator_id),
+                ("first", first.as_str()),
+            ];
+            if !cursor.is_empty() {
+                query.push(("after", cursor.as_str()));
+            }
+            let response = self
+                .get("chat/chatters", &query)
+                .await
+                .map_err(|f| f.into_error(classify_list_error))?;
+            let page: ChattersPage = response.json()?;
+            result
+                .chatters
+                .extend(page.data.into_iter().map(|c| c.user_login));
+            result.total = page.total;
+            cursor = page.pagination.cursor.unwrap_or_default();
+            if cursor.is_empty() || result.chatters.len() >= max_chatters {
+                return Ok(result);
+            }
+        }
+    }
+
+    /// `Helix::getModerators`: follows the cursor until `max_moderators` are
+    /// collected or there are no more pages.
+    /// <https://dev.twitch.tv/docs/api/reference#get-moderators>
+    ///
+    /// Errors: `UserMissingScope`, `UserNotAuthorized`, `Forwarded`, `Unknown`.
+    pub async fn get_moderators(
+        &self,
+        broadcaster_id: &str,
+        max_moderators: usize,
+    ) -> Result<Vec<ChannelUser>, Error> {
+        let mut result = Vec::new();
+        let first = NUM_MODERATORS_TO_FETCH_PER_REQUEST.to_string();
+        let mut cursor = String::new();
+        loop {
+            let mut query = vec![
+                ("broadcaster_id", broadcaster_id),
+                ("first", first.as_str()),
+            ];
+            if !cursor.is_empty() {
+                query.push(("after", cursor.as_str()));
+            }
+            let response = self
+                .get("moderation/moderators", &query)
+                .await
+                .map_err(|f| f.into_error(classify_list_error))?;
+            let page: Page<ChannelUser> = response.json()?;
+            result.extend(page.data);
+            cursor = page.pagination.cursor.unwrap_or_default();
+            if cursor.is_empty() || result.len() >= max_moderators {
+                return Ok(result);
+            }
+        }
+    }
+
+    /// `Helix::getChannelVIPs`: the first 100 VIPs (Twitch's maximum).
+    /// <https://dev.twitch.tv/docs/api/reference#get-vips>
+    ///
+    /// Errors: `UserMissingScope`, `UserNotBroadcaster`, `UserNotAuthorized`,
+    /// `Ratelimited`, `Forwarded`, `Unknown`.
+    pub async fn get_channel_vips(&self, broadcaster_id: &str) -> Result<Vec<ChannelUser>, Error> {
+        let response = self
+            .send(
+                self.request(
+                    Method::GET,
+                    "channels/vips",
+                    &[("broadcaster_id", broadcaster_id), ("first", "100")],
+                )
+                .header("Content-Type", "application/json"),
+            )
+            .await
+            .map_err(|f| {
+                f.into_error(|status, message| match status {
+                    401 if message.eq_ignore_ascii_case(
+                        "The ID in broadcaster_id must match the user ID found in the request's OAuth token.",
+                    ) =>
+                    {
+                        ErrorKind::UserNotBroadcaster
+                    }
+                    _ => classify_scope_or_forward(status, message),
+                })
+            })?;
+        Ok(response.json::<Data<ChannelUser>>()?.data)
+    }
+
+    // ----------------------------------------------------------- moderation
+
+    /// `Helix::banUser`: bans `user_id`, or times them out when `duration`
+    /// (seconds) is given.
+    /// <https://dev.twitch.tv/docs/api/reference#ban-user>
+    ///
+    /// Errors: `TargetBanned`, `CannotBanUser`, `ConflictingOperation`,
+    /// `UserMissingScope`, `UserNotAuthorized`, `Ratelimited`, `Forwarded`,
+    /// `Unknown`.
+    pub async fn ban_user(
+        &self,
+        broadcaster_id: &str,
+        moderator_id: &str,
+        user_id: &str,
+        duration: Option<u32>,
+        reason: &str,
+    ) -> Result<(), Error> {
+        let mut data = serde_json::json!({ "reason": reason, "user_id": user_id });
+        if let Some(duration) = duration {
+            data["duration"] = duration.into();
+        }
+        let response = self
+            .send(
+                self.request(
+                    Method::POST,
+                    "moderation/bans",
+                    &[
+                        ("broadcaster_id", broadcaster_id),
+                        ("moderator_id", moderator_id),
+                    ],
+                )
+                .json(&serde_json::json!({ "data": data })),
+            )
+            .await
+            .map_err(|f| {
+                f.into_error(|status, message| match status {
+                    400 if starts_with_ci(
+                        message,
+                        "The user specified in the user_id field is already banned",
+                    ) =>
+                    {
+                        ErrorKind::TargetBanned
+                    }
+                    400 if starts_with_ci(
+                        message,
+                        "The user specified in the user_id field may not be banned",
+                    ) =>
+                    {
+                        ErrorKind::CannotBanUser
+                    }
+                    409 => ErrorKind::ConflictingOperation,
+                    _ => classify_scope_or_forward(status, message),
+                })
+            })?;
+        warn_unexpected_status("banning a user", response.status, 200);
+        Ok(())
+    }
+
+    /// `Helix::unbanUser`: unbans or untimes-out a user.
+    /// <https://dev.twitch.tv/docs/api/reference#unban-user>
+    ///
+    /// Errors: `TargetNotBanned`, `ConflictingOperation`, `UserMissingScope`,
+    /// `UserNotAuthorized`, `Ratelimited`, `Forwarded`, `Unknown`.
+    pub async fn unban_user(
+        &self,
+        broadcaster_id: &str,
+        moderator_id: &str,
+        user_id: &str,
+    ) -> Result<(), Error> {
+        let response = self
+            .send(self.request(
+                Method::DELETE,
+                "moderation/bans",
+                &[
+                    ("broadcaster_id", broadcaster_id),
+                    ("moderator_id", moderator_id),
+                    ("user_id", user_id),
+                ],
+            ))
+            .await
+            .map_err(|f| {
+                f.into_error(|status, message| match status {
+                    400 if starts_with_ci(
+                        message,
+                        "The user in the user_id query parameter is not banned",
+                    ) =>
+                    {
+                        ErrorKind::TargetNotBanned
+                    }
+                    409 => ErrorKind::ConflictingOperation,
+                    401 if message.eq_ignore_ascii_case("incorrect user authorization")
+                        || starts_with_ci(
+                            message,
+                            "the id in broadcaster_id must match the user id",
+                        ) =>
+                    {
+                        ErrorKind::UserNotAuthorized
+                    }
+                    _ => classify_scope_or_forward(status, message),
+                })
+            })?;
+        warn_unexpected_status("unbanning a user", response.status, 204);
+        Ok(())
+    }
+
+    /// `Helix::deleteChatMessages`: deletes one message, or clears the chat
+    /// when `message_id` is `None` (`/clear`).
+    /// <https://dev.twitch.tv/docs/api/reference#delete-chat-messages>
+    ///
+    /// Errors: `MessageUnavailable` (404), `UserMissingScope`, `Forwarded`,
+    /// `Unknown`.
+    pub async fn delete_chat_messages(
+        &self,
+        broadcaster_id: &str,
+        moderator_id: &str,
+        message_id: Option<&str>,
+    ) -> Result<(), Error> {
+        let mut query = vec![
+            ("broadcaster_id", broadcaster_id),
+            ("moderator_id", moderator_id),
+        ];
+        if let Some(id) = message_id.filter(|id| !id.is_empty()) {
+            query.push(("message_id", id));
+        }
+        let response = self
+            .send(self.request(Method::DELETE, "moderation/chat", &query))
+            .await
+            .map_err(|f| {
+                f.into_error(|status, message| match status {
+                    404 => ErrorKind::MessageUnavailable,
+                    400 | 403 => ErrorKind::Forwarded,
+                    401 if starts_with_ci(message, "Missing scope") => ErrorKind::UserMissingScope,
+                    401 => ErrorKind::Forwarded,
+                    _ => ErrorKind::Unknown,
+                })
+            })?;
+        warn_unexpected_status("deleting chat messages", response.status, 204);
+        Ok(())
+    }
+
+    /// `Helix::manageAutoModMessages`: allows or denies a message AutoMod
+    /// held. `action` is `"ALLOW"` or `"DENY"`.
+    /// <https://dev.twitch.tv/docs/api/reference#manage-held-automod-messages>
+    ///
+    /// Errors: `MessageAlreadyProcessed` (400), `UserNotAuthenticated`
+    /// (401), `UserNotAuthorized` (403), `MessageNotFound` (404), `Unknown`.
+    pub async fn manage_automod_messages(
+        &self,
+        user_id: &str,
+        msg_id: &str,
+        action: &str,
+    ) -> Result<(), Error> {
+        self.send(
+            self.request(Method::POST, "moderation/automod/message", &[])
+                .json(&serde_json::json!({
+                    "user_id": user_id,
+                    "msg_id": msg_id,
+                    "action": action,
+                })),
+        )
+        .await
+        .map_err(|f| {
+            f.into_error(|status, _| match status {
+                400 => ErrorKind::MessageAlreadyProcessed,
+                401 => ErrorKind::UserNotAuthenticated,
+                403 => ErrorKind::UserNotAuthorized,
+                404 => ErrorKind::MessageNotFound,
+                _ => ErrorKind::Unknown,
+            })
+        })?;
+        Ok(())
+    }
+}
+
+/// `getChatters`/`getModerators`: 401 "Missing scope" or an "OAuth token"
+/// complaint, 403 not authorized, 400 forwarded.
+fn classify_list_error(status: u16, message: &str) -> ErrorKind {
+    match status {
+        400 => ErrorKind::Forwarded,
+        401 if starts_with_ci(message, "Missing scope") => ErrorKind::UserMissingScope,
+        401 if message.contains("OAuth token") => ErrorKind::UserNotAuthorized,
+        401 => ErrorKind::Forwarded,
+        403 => ErrorKind::UserNotAuthorized,
+        _ => ErrorKind::Unknown,
+    }
+}
+
+/// `fetchStreams`/`fetchChannels`: a 401 means the login expired.
+fn login_expired_or_unknown(status: u16, _message: &str) -> ErrorKind {
+    if status == 401 {
+        ErrorKind::UserNotAuthorized
+    } else {
+        ErrorKind::Unknown
+    }
+}
+
+fn warn_unexpected_status(what: &str, status: u16, expected: u16) {
+    if status != expected {
+        tracing::warn!(
+            "Success result for {what} was {status} but we expected it to be {expected}"
+        );
+    }
+}
+
+fn first_or_not_found<T>(items: Vec<T>) -> Result<T, Error> {
+    items.into_iter().next().ok_or_else(|| Error {
+        kind: ErrorKind::Unknown,
+        status: Some(200),
+        message: "Not found".to_owned(),
+    })
+}
+
+#[cfg(test)]
+mod tests;

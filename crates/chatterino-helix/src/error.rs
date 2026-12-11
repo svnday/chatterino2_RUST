@@ -1,0 +1,38 @@
+//! Helix errors, from the C++ `HelixEnums.hpp` failure enums.
+
+/// Why a Helix request failed. The union of the C++ per-endpoint error
+/// enums (`HelixBanUserError`, `HelixGetChattersError`, ...); each method
+/// lists the kinds it returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ErrorKind {
+    /// Anything not mapped below, including network errors.
+    Unknown,
+    /// Twitch's message is meant to be shown as is.
+    Forwarded,
+    UserMissingScope,
+    UserNotAuthenticated,
+    UserNotAuthorized,
+    UserNotBroadcaster,
+    Ratelimited,
+    ConflictingOperation,
+    // Bans
+    TargetBanned,
+    CannotBanUser,
+    TargetNotBanned,
+    // Messages
+    MessageUnavailable,
+    // AutoMod
+    MessageAlreadyProcessed,
+    MessageNotFound,
+}
+
+/// A failed Helix request.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{message}")]
+pub struct Error {
+    pub kind: ErrorKind,
+    /// The HTTP status, or `None` if no response arrived.
+    pub status: Option<u16>,
+    /// Twitch's `message` for the failure, or the network error.
+    pub message: String,
+}
