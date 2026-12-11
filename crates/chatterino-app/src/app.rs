@@ -121,6 +121,8 @@ pub struct ChatterinoApp {
     /// Each split's input box.
     inputs: HashMap<SplitId, SplitInput>,
     commands: Commands,
+    /// `/emotes/favouriteEmotes`, written back to the settings store on save.
+    favourite_emotes: Vec<String>,
     /// Commands offered by tab completion (`CommandSource`).
     command_items: Vec<chatterino_core::completion::CommandItem>,
     /// The split that was clicked or typed in last (`selected split`).
@@ -227,6 +229,7 @@ impl ChatterinoApp {
             inputs: HashMap::new(),
             commands: commands::load(),
             command_items: Vec::new(),
+            favourite_emotes: settings.get(&keys::FAVOURITE_EMOTES),
             focused: None,
             channel_dialog: None,
             dragging: None,
@@ -1065,8 +1068,9 @@ impl ChatterinoApp {
         let completion = self.state.channel(&name).map(|channel| CompletionInput {
             channel,
             commands: &self.command_items,
-            settings: chatterino_core::completion::CompletionSettings::default(),
+            settings: completion_settings(&self.settings),
             images: &mut self.images,
+            favourites: &mut self.favourite_emotes,
         });
         let send = input.show(&mut input_ui, input_id, &hint, completion);
         if input_ui.ctx().memory(|m| m.has_focus(input_id)) {
@@ -1196,6 +1200,8 @@ impl eframe::App for ChatterinoApp {
         eframe::set_value(storage, TABS_KEY, &saved);
         eframe::set_value(storage, HIGHLIGHTS_KEY, self.state.highlight_settings());
         eframe::set_value(storage, IGNORE_PHRASES_KEY, &self.state.ignores().phrases);
+        self.settings
+            .set(&keys::FAVOURITE_EMOTES, self.favourite_emotes.clone());
         self.save_layout();
         self.settings.save();
     }
@@ -1382,6 +1388,20 @@ fn format_duration_exact(secs: u64) -> String {
         return format!("{hours}h");
     }
     format!("{}d", hours / 24)
+}
+
+/// The autocompletion settings (`/behaviour/autocompletion/...`).
+fn completion_settings(settings: &Settings) -> chatterino_core::completion::CompletionSettings {
+    chatterino_core::completion::CompletionSettings {
+        prefix_only_emote_completion: settings.get(&keys::PREFIX_ONLY_EMOTE_COMPLETION),
+        user_completion_only_with_at: settings.get(&keys::USER_COMPLETION_ONLY_WITH_AT),
+        emote_completion_with_colon: settings.get(&keys::EMOTE_COMPLETION_WITH_COLON),
+        show_username_completion_menu: settings.get(&keys::SHOW_USERNAME_COMPLETION_MENU),
+        always_include_broadcaster: settings
+            .get(&keys::ALWAYS_INCLUDE_BROADCASTER_IN_USER_COMPLETIONS),
+        use_smart_emote_completion: settings.get(&keys::USE_SMART_EMOTE_COMPLETION),
+        mention_users_with_comma: settings.get(&keys::MENTION_USERS_WITH_COMMA),
+    }
 }
 
 #[cfg(test)]

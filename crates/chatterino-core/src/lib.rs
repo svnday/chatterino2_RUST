@@ -6,6 +6,7 @@
 pub mod color;
 pub mod commands;
 pub mod completion;
+pub mod emote_popup;
 pub mod highlights;
 pub mod ignores;
 pub mod input_history;

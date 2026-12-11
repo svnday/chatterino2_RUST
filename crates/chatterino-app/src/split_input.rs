@@ -11,6 +11,7 @@
 //! | Ctrl+Enter, Ctrl+Shift+Enter      | send message and keep text    |
 //! | Up / Down                         | previous / next sent message  |
 //! | Tab / Shift+Tab                   | complete emote, user, command |
+//! | Ctrl+E                            | open the emote picker         |
 //!
 //! While the `:emote` / `@user` popup is open, Up/Down pick a row,
 //! Enter/Tab insert it and Escape closes it. Pasted newlines are kept while
@@ -24,6 +25,7 @@ use chatterino_core::completion::{
 use chatterino_core::input_history::InputHistory;
 use eframe::egui::{self, Key, Modifiers, vec2};
 
+use crate::emote_popup::EmotePopup;
 use crate::images::ImageStore;
 
 /// What the user asked the input box to do this frame.
@@ -39,6 +41,8 @@ pub struct CompletionInput<'a> {
     pub commands: &'a [CommandItem],
     pub settings: CompletionSettings,
     pub images: &'a mut ImageStore,
+    /// `/emotes/favouriteEmotes`, for the emote picker.
+    pub favourites: &'a mut Vec<String>,
 }
 
 /// The open `:emote` / `@user` popup.
@@ -57,6 +61,7 @@ pub struct SplitInput {
     popup: Option<Popup>,
     /// Text and cursor at the end of the last frame, to notice edits.
     last: Option<(String, usize)>,
+    emote_popup: EmotePopup,
 }
 
 impl SplitInput {
@@ -77,20 +82,37 @@ impl SplitInput {
             self.popup = None;
         }
 
-        let response = ui.add(
-            egui::TextEdit::multiline(&mut self.text)
-                .id(id)
-                .hint_text(hint)
-                .desired_rows(1)
-                .desired_width(f32::INFINITY)
-                .lock_focus(true)
-                .return_key(None),
-        );
+        let mut open_picker = false;
+        let response = ui
+            .horizontal(|ui| {
+                let response = ui.add(
+                    egui::TextEdit::multiline(&mut self.text)
+                        .id(id)
+                        .hint_text(hint)
+                        .desired_rows(1)
+                        .desired_width(ui.available_width() - 28.0)
+                        .lock_focus(true)
+                        .return_key(None),
+                );
+                // The emote button (`ui_.emoteButton`).
+                if ui
+                    .add(egui::Button::new("☺").frame(false))
+                    .on_hover_text("Emotes (Ctrl+E)")
+                    .clicked()
+                {
+                    open_picker = true;
+                }
+                response
+            })
+            .inner;
+        if open_picker {
+            self.emote_popup.open();
+        }
 
         // Typing or moving the cursor ends a Tab completion and updates the
         // popup (`onTextChanged`, `onCursorPositionChanged`).
-        let cursor = cursor(&ctx, id).unwrap_or_else(|| self.text.chars().count());
-        let now = (self.text.clone(), cursor);
+        let cursor_now = cursor(&ctx, id).unwrap_or_else(|| self.text.chars().count());
+        let now = (self.text.clone(), cursor_now);
         if self.last.as_ref() != Some(&now) {
             self.tab = None;
             self.last = Some(now);
@@ -101,6 +123,22 @@ impl SplitInput {
 
         if focused && let (Some(c), Some(_)) = (completion.as_mut(), self.popup.as_ref()) {
             self.draw_popup(ui, id, response.rect, c);
+        }
+
+        if let Some(c) = completion.as_mut()
+            && let Some(name) = self.emote_popup.show(
+                &ctx,
+                id.with("emote-popup"),
+                c.channel,
+                c.favourites,
+                c.images,
+            )
+        {
+            let at = cursor(&ctx, id).unwrap_or_else(|| self.text.chars().count());
+            let (text, new_cursor) =
+                chatterino_core::emote_popup::insert_emote(&self.text, at, &name);
+            self.text = text;
+            self.set_text_cursor(&ctx, id, new_cursor);
         }
         action
     }
@@ -140,6 +178,10 @@ impl SplitInput {
                 }
                 return None;
             }
+        }
+
+        if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::E)) {
+            self.emote_popup.open();
         }
 
         // Tab / Shift+Tab without Ctrl (`ResizingTextEdit::keyPressEvent`).

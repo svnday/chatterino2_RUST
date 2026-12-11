@@ -65,27 +65,11 @@ pub fn load() -> Commands {
     commands
 }
 
-/// Where `commands.json` lives: `Settings/` in the app data folder, like
-/// `Paths::settingsDirectory` (`%APPDATA%\Chatterino2-Rust\Settings` on
-/// Windows). The file has the C++ format, so a `commands.json` copied from
-/// Chatterino works as is.
-///
-/// TODO: switch to `chatterino_core::paths` once it lands.
+/// Where `commands.json` lives: next to `settings.json`, like
+/// `Paths::settingsDirectory`. The file has the C++ format, so a
+/// `commands.json` copied from Chatterino works as is.
 fn settings_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("CHATTERINO_SETTINGS_DIR") {
-        return Some(dir.into());
-    }
-    #[cfg(windows)]
-    let base = std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("Chatterino2-Rust"));
-    #[cfg(target_os = "macos")]
-    let base = std::env::var_os("HOME")
-        .map(|home| PathBuf::from(home).join("Library/Application Support/chatterino-rust"));
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let base = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-        .map(|d| d.join("chatterino-rust"));
-    base.map(|b| b.join("Settings"))
+    super::settings_dir()
 }
 
 fn commands_path() -> Option<PathBuf> {

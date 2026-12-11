@@ -15,6 +15,7 @@
 mod accounts;
 mod app;
 mod chat_view;
+mod emote_popup;
 mod emotes;
 mod images;
 mod settings_dialog;
