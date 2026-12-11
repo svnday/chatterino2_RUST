@@ -23,6 +23,7 @@ use tokio::runtime::Handle;
 
 use crate::accounts::{self, Account};
 use crate::chat_view::{ChatAction, ChatView, theme_color as rgba};
+use crate::crash::LastRunCrashDialog;
 use crate::emotes::EmoteLoader;
 use crate::fonts::{self, FontSettings};
 use crate::images::ImageStore;
@@ -319,6 +320,8 @@ pub struct ChatterinoApp {
     themes: Vec<ThemeDescriptor>,
     /// Set while `/c2-theme-autoreload` is on.
     theme_reload: Option<AutoReload>,
+    /// Shown after the app restarted itself from a crash.
+    pub crash_dialog: Option<LastRunCrashDialog>,
 }
 
 impl ChatterinoApp {
@@ -444,6 +447,7 @@ impl ChatterinoApp {
             theme: Theme::default(),
             themes: Vec::new(),
             theme_reload: None,
+            crash_dialog: None,
         };
         app.command_items = commands::completion_items(&app.commands);
         app.load_theme();
@@ -1865,6 +1869,11 @@ impl eframe::App for ChatterinoApp {
         self.apply_highlight_settings();
         self.chat_view.fade_history = self.settings.get(&keys::FADE_MESSAGE_HISTORY);
         self.state.moderation = moderation_options(&self.settings);
+        if let Some(dialog) = &self.crash_dialog
+            && !dialog.show(&self.ctx)
+        {
+            self.crash_dialog = None;
+        }
         while let Ok(event) = self.events.try_recv() {
             if let ClientEvent::AuthFailed { .. } = &event {
                 // The saved token stopped working (revoked or expired).

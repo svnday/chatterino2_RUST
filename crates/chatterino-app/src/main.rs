@@ -9,12 +9,15 @@
 //! `TWITCH_LOGIN`/`TWITCH_TOKEN`, if set, override the saved account.
 //! `CHATTERINO_IRC_URL` points the app at another server, such as the
 //! offline fake from `cargo run -p chatterino-twitch --example fake_twitch`.
+//! `CHATTERINO_LOG_TO_FILE=<path>` also writes the log to that file, which
+//! is the only way to see it from a release build on Windows (no console).
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod accounts;
 mod app;
 mod chat_view;
+mod crash;
 mod emote_popup;
 mod emotes;
 mod fonts;
@@ -24,13 +27,52 @@ mod split_input;
 mod twitch_services;
 mod user_card;
 
-fn main() -> eframe::Result {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "chatterino_twitch=warn,chatterino=warn".into()),
-        )
+/// `FileLogger`: the file named by `CHATTERINO_LOG_TO_FILE`
+/// (`env::LOG_TO_FILE`), truncated at start.
+const LOG_TO_FILE: &str = "CHATTERINO_LOG_TO_FILE";
+
+fn init_logging() {
+    use tracing_subscriber::prelude::*;
+    let filter = || {
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| "chatterino_twitch=warn,chatterino=warn".into())
+    };
+    let file = std::env::var_os(LOG_TO_FILE)
+        .filter(|p| !p.is_empty())
+        .and_then(|path| match std::fs::File::create(&path) {
+            Ok(file) => Some(file),
+            Err(err) => {
+                eprintln!(
+                    "Unable to open log file {}. Error reported by the system was: {err}",
+                    std::path::Path::new(&path).display()
+                );
+                None
+            }
+        });
+    let file_layer = file.map(|file| {
+        tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(file))
+            .with_filter(filter())
+    });
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().with_filter(filter()))
+        .with(file_layer)
         .init();
+}
+
+fn main() -> eframe::Result {
+    init_logging();
+    let paths = chatterino_core::paths::Paths::new(None).ok();
+    if let Some(paths) = &paths {
+        crash::install(paths.crashdumps.clone());
+        let crashes = paths.crashdumps.clone();
+        // `clearCrashes`, a minute after start.
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+            crash::clear_old_reports(&crashes);
+        });
+    }
 
     // Networking runs on a tokio runtime in the background; egui owns the
     // main thread.
@@ -41,7 +83,11 @@ fn main() -> eframe::Result {
         .build()
         .expect("failed to start the network runtime");
     let handle = runtime.handle().clone();
-    let extra_channels: Vec<String> = std::env::args().skip(1).collect();
+    let mut extra_channels: Vec<String> = std::env::args().skip(1).collect();
+    let crash_recovery = extra_channels
+        .iter()
+        .any(|a| a == crash::CRASH_RECOVERY_ARG);
+    extra_channels.retain(|a| a != crash::CRASH_RECOVERY_ARG);
 
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
@@ -54,11 +100,11 @@ fn main() -> eframe::Result {
         "Chatterino",
         options,
         Box::new(move |cc| {
-            Ok(Box::new(app::ChatterinoApp::new(
-                cc,
-                handle,
-                &extra_channels,
-            )))
+            let mut app = app::ChatterinoApp::new(cc, handle, &extra_channels);
+            if crash_recovery && let Some(paths) = &paths {
+                app.crash_dialog = Some(crash::LastRunCrashDialog::new(&paths.crashdumps));
+            }
+            Ok(Box::new(app))
         }),
     )
 }

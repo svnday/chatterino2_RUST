@@ -719,6 +719,7 @@ dependencies = [
  "chrono",
  "eframe",
  "egui_extras",
+ "fastrand",
  "fontdb",
  "image",
  "keyring",
