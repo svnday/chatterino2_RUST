@@ -39,3 +39,9 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# Image decoding is ~20x slower unoptimized, which makes animated emotes
+# crawl in debug builds. Optimize dependencies even there; our own crates
+# stay quick to rebuild.
+[profile.dev.package."*"]
+opt-level = 3
