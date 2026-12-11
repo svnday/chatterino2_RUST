@@ -8,12 +8,18 @@
 //!
 //! Only messages in view are painted. Layouts are cached per message and
 //! redone when the width, the screen scale, or a loaded image changes.
+//!
+//! Clicks follow `ChannelView::handleMouseClick` and `handleLinkClick`:
+//! left or middle click opens a link or a user's card; right click on a
+//! username mentions them, anywhere else opens the message context menu
+//! (`ChannelView::addContextMenuItems`).
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use chatterino_core::{Channel, Message, MessageKind, Rgb, Word};
-use chatterino_providers::ImageSet;
+use chatterino_core::highlights::Rgba;
+use chatterino_core::{Channel, MENTIONS_CHANNEL, Message, MessageKind, Rgb, Word};
+use chatterino_providers::{Emote, ImageSet};
 use eframe::egui::{self, Color32, FontId, Galley, Pos2, Rect, Sense, Vec2, pos2, vec2};
 
 use crate::emotes::Badges;
@@ -30,7 +36,8 @@ const TIMESTAMP_COLOR: Color32 = Color32::from_gray(120);
 const TEXT_COLOR: Color32 = Color32::from_gray(225);
 const SYSTEM_COLOR: Color32 = Color32::from_gray(150);
 const DISABLED_COLOR: Color32 = Color32::from_gray(95);
-const HIGHLIGHT_BG: Color32 = Color32::from_rgb(0x3A, 0x2A, 0x55);
+/// `messages.textColors.link` in the Dark theme.
+const LINK_COLOR: Color32 = Color32::from_rgb(0x42, 0x86, 0xF4);
 /// Stale layouts redone per frame outside the visible area.
 const RELAYOUT_BUDGET: usize = 50;
 
@@ -38,6 +45,7 @@ enum Item {
     Text {
         pos: Pos2,
         galley: Arc<Galley>,
+        link: Option<ElementLink>,
     },
     /// An emote or badge; several URLs for zero-width layers.
     Image {
@@ -45,7 +53,85 @@ enum Item {
         layers: Vec<(String, Vec2)>,
         tooltip: Tooltip,
         dim: bool,
+        /// Its images and page, for the context menu; one per emote of a
+        /// layered emote.
+        menu: Vec<ImageMenu>,
     },
+}
+
+impl Item {
+    fn rect(&self) -> Rect {
+        match self {
+            Item::Text { pos, galley, .. } => Rect::from_min_size(*pos, galley.size()),
+            Item::Image { rect, .. } => *rect,
+        }
+    }
+}
+
+/// What clicking an element does (`Link` in `MessageElement.hpp`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ElementLink {
+    Url(String),
+    /// Opens the user's card; the value is their name.
+    UserInfo(String),
+    /// A whisper's sender: opens their card, right click starts `/w name `.
+    UserWhisper(String),
+}
+
+/// An emote's or badge's images for "Open" and "Copy" in the context menu
+/// (`addEmoteContextMenuItems`).
+#[derive(Debug, Clone, PartialEq)]
+struct ImageMenu {
+    /// Set for each emote of a layered emote, which gets its own submenu.
+    name: Option<String>,
+    /// "emote" or "badge".
+    kind: &'static str,
+    /// The 1x, 2x and 3x image URLs that exist.
+    urls: Vec<String>,
+    home_page: Option<String>,
+}
+
+impl ImageMenu {
+    fn new(
+        name: Option<String>,
+        kind: &'static str,
+        set: &ImageSet,
+        home_page: Option<String>,
+    ) -> Self {
+        Self {
+            name,
+            kind,
+            urls: set.images.iter().flatten().map(|i| i.url.clone()).collect(),
+            home_page,
+        }
+    }
+
+    fn emote(name: Option<String>, emote: &Emote) -> Self {
+        Self::new(name, "emote", &emote.images, emote.home_page.clone())
+    }
+}
+
+/// Something the chat view asks the rest of the app to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatAction {
+    /// Open a user's card (`ChannelView::showUserInfoPopup`).
+    OpenUserCard { user: String, channel: String },
+    /// Right click on a username: add `@user` to the input.
+    Mention(String),
+    /// Right click on a whisper's sender: add `/w user ` to the input.
+    Whisper(String),
+    /// "Open in new split" / "Open in new tab" on a Twitch channel link.
+    OpenChannel { name: String, new_tab: bool },
+}
+
+/// The element a context menu was opened on.
+#[derive(Debug, Clone)]
+struct MenuTarget {
+    seq: u64,
+    link: Option<ElementLink>,
+    images: Vec<ImageMenu>,
+    /// Shift was held: also offer "Copy message ID".
+    shift: bool,
 }
 
 /// What hovering an emote or badge shows: for each entry, an image (URL)
@@ -59,7 +145,8 @@ struct Layout {
     /// after it arrives (timeouts, deletions).
     state: (bool, bool),
     height: f32,
-    highlighted: bool,
+    /// The highlight color blended over the background, if any.
+    highlight: Option<Color32>,
     items: Vec<Item>,
 }
 
@@ -70,6 +157,7 @@ pub struct ChatView {
     splits: HashMap<u64, HashMap<u64, Layout>>,
     /// Per split, the first message seq still shown after `/clearmessages`.
     cleared_before: HashMap<u64, u64>,
+    menu: Option<MenuTarget>,
 }
 
 impl ChatView {
@@ -89,6 +177,7 @@ impl ChatView {
         }
     }
 
+    /// Draws the channel and returns what the user asked for by clicking.
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -97,7 +186,9 @@ impl ChatView {
         images: &mut ImageStore,
         badges: &Badges,
         badge_generation: u64,
-    ) {
+    ) -> Vec<ChatAction> {
+        let mut actions = Vec::new();
+        let menu = &mut self.menu;
         let cleared_before = self.cleared_before.get(&split).copied().unwrap_or(0);
         let skip = channel.messages.partition_point(|m| m.seq < cleared_before);
         let messages = channel.messages.range(skip..);
@@ -123,6 +214,10 @@ impl ChatView {
                     images,
                     badges,
                     channel: &channel.name,
+                    // Channel::shouldIgnoreHighlights
+                    ignore_highlights: channel.is_special(),
+                    // ChannelView: MessageElementFlag::ChannelName
+                    show_channel_name: channel.name == MENTIONS_CHANNEL,
                     width,
                     ppp,
                 };
@@ -162,12 +257,14 @@ impl ChatView {
                     ctx.ui.ctx().request_repaint();
                 }
 
-                let (rect, response) = ctx.ui.allocate_exact_size(vec2(width, top), Sense::hover());
+                let (rect, response) = ctx.ui.allocate_exact_size(vec2(width, top), Sense::click());
                 let painter = ctx.ui.painter_at(ctx.ui.clip_rect());
                 let time = ctx.ui.input(|i| i.time);
                 let hover = response.hover_pos();
                 let mut tooltip = None;
                 let mut animated = false;
+                // The message and element under the pointer.
+                let mut hovered: Option<(u64, Option<&Item>)> = None;
 
                 for (msg, msg_top) in messages.zip(tops) {
                     let layout = &cache[&msg.seq];
@@ -175,16 +272,27 @@ impl ChatView {
                         continue;
                     }
                     let origin = rect.min + vec2(0.0, msg_top);
-                    if layout.highlighted {
+                    if let Some(p) = hover
+                        && p.y >= origin.y
+                        && p.y < origin.y + layout.height
+                    {
+                        let item = layout
+                            .items
+                            .iter()
+                            .find(|i| i.rect().translate(origin.to_vec2()).contains(p));
+                        hovered = Some((msg.seq, item));
+                    }
+                    if let Some(color) = layout.highlight {
+                        // blendColors: the highlight's alpha over the background.
                         painter.rect_filled(
                             Rect::from_min_size(origin, vec2(width, layout.height)),
                             0.0,
-                            HIGHLIGHT_BG,
+                            color,
                         );
                     }
                     for item in &layout.items {
                         match item {
-                            Item::Text { pos, galley } => {
+                            Item::Text { pos, galley, .. } => {
                                 painter.galley(origin + pos.to_vec2(), galley.clone(), TEXT_COLOR);
                             }
                             Item::Image {
@@ -192,6 +300,7 @@ impl ChatView {
                                 layers,
                                 tooltip: tip,
                                 dim,
+                                ..
                             } => {
                                 let r = r.translate(origin.to_vec2());
                                 let tint = if *dim {
@@ -229,9 +338,276 @@ impl ChatView {
                 if let (Some(tip), Some(pointer)) = (tooltip, hover) {
                     show_tooltip(ctx.ui.ctx(), ctx.images, pointer, tip);
                 }
-                drop(response);
+
+                let link = hovered.and_then(|(_, i)| match i {
+                    Some(Item::Text { link, .. }) => link.clone(),
+                    _ => None,
+                });
+                if link.is_some() {
+                    ctx.ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if response.clicked() || response.middle_clicked() {
+                    match link {
+                        Some(ElementLink::Url(url)) => open_url(&url),
+                        Some(ElementLink::UserInfo(user) | ElementLink::UserWhisper(user)) => {
+                            actions.push(ChatAction::OpenUserCard {
+                                user,
+                                channel: channel.name.clone(),
+                            })
+                        }
+                        None => {}
+                    }
+                } else if response.secondary_clicked()
+                    && let Some((seq, item)) = hovered
+                {
+                    if let Some(ElementLink::UserInfo(user)) = link {
+                        // usernameRightClickBehavior's default, Mention.
+                        actions.push(ChatAction::Mention(user));
+                    } else if let Some(ElementLink::UserWhisper(user)) = link {
+                        actions.push(ChatAction::Whisper(user));
+                    } else {
+                        *menu = Some(MenuTarget {
+                            seq,
+                            link,
+                            images: match item {
+                                Some(Item::Image { menu, .. }) => menu.clone(),
+                                _ => Vec::new(),
+                            },
+                            shift: ctx.ui.input(|i| i.modifiers.shift_only()),
+                        });
+                    }
+                }
+                if menu.is_some() {
+                    response.context_menu(|ui| {
+                        if let Some(target) = menu.as_ref()
+                            && let Some(msg) = channel.messages.iter().find(|m| m.seq == target.seq)
+                        {
+                            context_menu(ui, target, msg, &mut actions);
+                        }
+                    });
+                    if !response.context_menu_opened() {
+                        *menu = None;
+                    }
+                }
             });
+        actions
     }
+}
+
+/// `ChannelView::addContextMenuItems`: image, link, message, Twitch link
+/// and hidden (Shift) items, in that order.
+fn context_menu(
+    ui: &mut egui::Ui,
+    target: &MenuTarget,
+    msg: &Message,
+    actions: &mut Vec<ChatAction>,
+) {
+    // addImageContextMenuItems
+    if let [single] = target.images.as_slice() {
+        image_menu_items(ui, single);
+    } else {
+        for image in &target.images {
+            ui.menu_button(image.name.as_deref().unwrap_or_default(), |ui| {
+                image_menu_items(ui, image);
+            });
+        }
+    }
+    if !target.images.is_empty() {
+        ui.separator();
+    }
+
+    // addLinkContextMenuItems
+    let url = match &target.link {
+        Some(ElementLink::Url(url)) => Some(url.as_str()),
+        _ => None,
+    };
+    if let Some(url) = url {
+        if ui.button("Open link").clicked() {
+            open_url(url);
+            ui.close();
+        }
+        if ui.button("Copy link").clicked() {
+            copy(ui, url);
+        }
+        ui.separator();
+    }
+
+    // addMessageContextMenuItems
+    if ui.button("Copy message").clicked() {
+        copy(ui, &copy_text(msg, false));
+    }
+    if ui.button("Copy full message").clicked() {
+        copy(ui, &copy_text(msg, true));
+    }
+
+    // addTwitchLinkContextMenuItems
+    if let Some(name) = url.and_then(twitch_channel_from_url) {
+        ui.separator();
+        if ui.button("Open in new split").clicked() {
+            actions.push(ChatAction::OpenChannel {
+                name: name.clone(),
+                new_tab: false,
+            });
+            ui.close();
+        }
+        if ui.button("Open in new tab").clicked() {
+            actions.push(ChatAction::OpenChannel {
+                name: name.clone(),
+                new_tab: true,
+            });
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("Open player in browser").clicked() {
+            // FromTwitchLinkOpenChannelIn::BrowserPlayer
+            open_url(&format!(
+                "https://player.twitch.tv/?channel={name}&parent=twitch.tv"
+            ));
+            ui.close();
+        }
+    }
+
+    // addHiddenContextMenuItems
+    if target.shift
+        && let Some(id) = &msg.id
+        && ui.button("Copy message ID").clicked()
+    {
+        copy(ui, id);
+    }
+}
+
+/// `addEmoteContextMenuItems`: "Open" and "Copy" submenus with each image
+/// size and the emote's page.
+fn image_menu_items(ui: &mut egui::Ui, image: &ImageMenu) {
+    for (title, open) in [("Open", true), ("Copy", false)] {
+        ui.menu_button(title, |ui| {
+            for (i, url) in image.urls.iter().enumerate() {
+                if ui.button(format!("{}x link", 1 << i)).clicked() {
+                    if open {
+                        open_url(url);
+                        ui.close();
+                    } else {
+                        copy(ui, url);
+                    }
+                }
+            }
+            if let Some(page) = &image.home_page {
+                ui.separator();
+                let label = format!("{title} {} link", image.kind);
+                if ui.button(label).clicked() {
+                    if open {
+                        open_url(page);
+                        ui.close();
+                    } else {
+                        copy(ui, page);
+                    }
+                }
+            }
+        });
+    }
+}
+
+fn copy(ui: &mut egui::Ui, text: &str) {
+    ui.ctx().copy_text(text.to_owned());
+    ui.close();
+}
+
+fn open_url(url: &str) {
+    if let Err(err) = webbrowser::open(url) {
+        tracing::warn!("could not open {url}: {err}");
+    }
+}
+
+/// `MessageLayoutContainer::addSelectionText` over the whole message.
+/// "Copy message" (`CopyMode::OnlyTextAndEmotes`) leaves out the
+/// timestamp and username; "Copy full message" keeps them.
+fn copy_text(msg: &Message, full: bool) -> String {
+    let mut out = String::new();
+    if full {
+        out.push_str(&msg.time.format(TIMESTAMP_FORMAT).to_string());
+        out.push(' ');
+        if msg.kind == MessageKind::Chat {
+            out.push_str(&msg.display_name);
+            out.push_str(if msg.is_action { " " } else { ": " });
+        }
+    }
+    for word in &msg.words {
+        match word {
+            Word::Text(t) => {
+                out.push_str(t);
+                out.push(' ');
+            }
+            Word::Emote {
+                emote,
+                layers,
+                trailing_space,
+            } => {
+                out.push_str(&emote.name);
+                for layer in layers {
+                    out.push(' ');
+                    out.push_str(&layer.name);
+                }
+                if *trailing_space {
+                    out.push(' ');
+                }
+            }
+            Word::Link(link) => {
+                out.push_str(&link.prefix);
+                out.push_str(&link.lowercase);
+                out.push_str(&link.suffix);
+                out.push(' ');
+            }
+        }
+    }
+    out.trim_end().to_owned()
+}
+
+/// The channel a twitch.tv link points to, as in
+/// `ChannelView::addTwitchLinkContextMenuItems`.
+fn twitch_channel_from_url(url: &str) -> Option<String> {
+    const IGNORED: [&str; 17] = [
+        "directory",
+        "downloads",
+        "drops",
+        "friends",
+        "inventory",
+        "jobs",
+        "login",
+        "messages",
+        "payments",
+        "profile",
+        "security",
+        "settings",
+        "signup",
+        "subscriptions",
+        "turbo",
+        "videos",
+        "wallet",
+    ];
+    // ^(?:https?://)?(?:www\.|go\.)?twitch\.tv/(?:popout/)?([a-z0-9_]{3,}), any case.
+    let lower = url.to_ascii_lowercase();
+    let mut rest = lower.as_str();
+    for p in ["https://", "http://"] {
+        if let Some(r) = rest.strip_prefix(p) {
+            rest = r;
+            break;
+        }
+    }
+    for p in ["www.", "go."] {
+        if let Some(r) = rest.strip_prefix(p) {
+            rest = r;
+            break;
+        }
+    }
+    rest = rest.strip_prefix("twitch.tv/")?;
+    rest = rest.strip_prefix("popout/").unwrap_or(rest);
+    let end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(rest.len());
+    // The C++ takes the name from the original URL, in its own case.
+    let start = url.len() - rest.len();
+    let name = &url[start..start + end];
+    (end >= 3 && !IGNORED.contains(&&lower[start..start + end])).then(|| name.to_owned())
 }
 
 struct LayoutCtx<'a> {
@@ -239,6 +615,8 @@ struct LayoutCtx<'a> {
     images: &'a mut ImageStore,
     badges: &'a Badges,
     channel: &'a str,
+    ignore_highlights: bool,
+    show_channel_name: bool,
     width: f32,
     ppp: f32,
 }
@@ -299,17 +677,19 @@ impl Lines {
             };
             let pos = pos2(MARGIN_X + p.x, self.y + height - p.size.y + extra);
             self.items.push(match p.item {
-                Item::Text { galley, .. } => Item::Text { pos, galley },
+                Item::Text { galley, link, .. } => Item::Text { pos, galley, link },
                 Item::Image {
                     layers,
                     tooltip,
                     dim,
+                    menu,
                     ..
                 } => Item::Image {
                     rect: Rect::from_min_size(pos, p.size),
                     layers,
                     tooltip,
                     dim,
+                    menu,
                 },
             });
         }
@@ -326,9 +706,25 @@ impl LayoutCtx<'_> {
     }
 
     fn text(&self, lines: &mut Lines, text: &str, color: Color32, trailing_space: bool) {
+        self.text_with_link(lines, text, color, trailing_space, None);
+    }
+
+    fn text_with_link(
+        &self,
+        lines: &mut Lines,
+        text: &str,
+        color: Color32,
+        trailing_space: bool,
+        link: Option<ElementLink>,
+    ) {
         let galley = self.galley(text.to_owned(), color);
         if galley.size().x <= lines.max_width {
-            lines.add(galley.size(), false, trailing_space, text_item(galley));
+            lines.add(
+                galley.size(),
+                false,
+                trailing_space,
+                text_item(galley, link),
+            );
             return;
         }
         // A word wider than the line is split by characters.
@@ -339,13 +735,18 @@ impl LayoutCtx<'_> {
             if width > lines.max_width - lines.x && chunk.chars().count() > 1 {
                 chunk.pop();
                 let galley = self.galley(std::mem::take(&mut chunk), color);
-                lines.add(galley.size(), false, false, text_item(galley));
+                lines.add(galley.size(), false, false, text_item(galley, link.clone()));
                 lines.break_line();
                 chunk.push(ch);
             }
         }
         let galley = self.galley(chunk, color);
-        lines.add(galley.size(), false, trailing_space, text_item(galley));
+        lines.add(
+            galley.size(),
+            false,
+            trailing_space,
+            text_item(galley, link),
+        );
     }
 
     /// The URL to draw and the size it takes up: the loaded image's size
@@ -375,13 +776,19 @@ impl LayoutCtx<'_> {
         let dim = msg.disabled;
         let text_color = if dim { DISABLED_COLOR } else { TEXT_COLOR };
 
+        // MessageBuilder::appendChannelName, shown in /mentions.
+        if self.show_channel_name && !msg.channel.is_empty() && !msg.channel.starts_with('/') {
+            self.text(&mut lines, &format!("#{}", msg.channel), SYSTEM_COLOR, true);
+        }
         let time = msg.time.format(TIMESTAMP_FORMAT).to_string();
         self.text(&mut lines, &time, TIMESTAMP_COLOR, true);
 
         if msg.kind == MessageKind::System {
             for word in &msg.words {
-                if let Word::Text(t) = word {
-                    self.text(&mut lines, t, SYSTEM_COLOR, true);
+                match word {
+                    Word::Text(t) => self.text(&mut lines, t, SYSTEM_COLOR, true),
+                    Word::Link(link) => self.link(&mut lines, link, SYSTEM_COLOR),
+                    Word::Emote { .. } => {}
                 }
             }
         } else {
@@ -391,11 +798,26 @@ impl LayoutCtx<'_> {
             } else {
                 rgb(msg.name_color)
             };
-            if msg.is_action {
-                self.text(&mut lines, &msg.display_name, name_color, true);
+            // appendUsername: the link holds the display name, or the
+            // login when the display name is localized.
+            let user = match &msg.sender_login {
+                Some(login) if !msg.display_name.eq_ignore_ascii_case(login) => login.clone(),
+                _ => msg.display_name.clone(),
+            };
+            if let Some(to) = &msg.whisper_to {
+                // appendUsername for a received whisper: `sender -> me:`,
+                // the sender linked as Link::UserWhisper.
+                let link = Some(ElementLink::UserWhisper(msg.display_name.clone()));
+                self.text_with_link(&mut lines, &msg.display_name, name_color, true, link);
+                self.text(&mut lines, "->", SYSTEM_COLOR, true);
+                self.text(&mut lines, &format!("{to}:"), text_color, true);
+            } else if msg.is_action {
+                let link = Some(ElementLink::UserInfo(user));
+                self.text_with_link(&mut lines, &msg.display_name, name_color, true, link);
             } else {
                 let name = format!("{}:", msg.display_name);
-                self.text(&mut lines, &name, name_color, true);
+                let link = Some(ElementLink::UserInfo(user));
+                self.text_with_link(&mut lines, &name, name_color, true, link);
                 if let Some(parent) = &msg.reply_to {
                     self.text(&mut lines, &format!("↪ @{parent}"), SYSTEM_COLOR, true);
                 }
@@ -417,7 +839,10 @@ impl LayoutCtx<'_> {
             key,
             state: (msg.disabled, msg.deleted),
             height: lines.y + MARGIN_Y,
-            highlighted: msg.highlighted,
+            highlight: msg
+                .highlight_color
+                .filter(|_| msg.highlighted && !self.ignore_highlights)
+                .map(rgba),
             items: lines.items,
         }
     }
@@ -437,8 +862,28 @@ impl LayoutCtx<'_> {
                 layers: vec![(url, size)],
                 tooltip: vec![(large, badge_tooltip(&image.title, badge, msg))],
                 dim,
+                menu: vec![ImageMenu::new(None, "badge", &image.images, None)],
             };
             lines.add(size, false, true, item);
+        }
+    }
+
+    /// `MessageBuilder::addLink`: the prefix and suffix are plain text
+    /// touching the link.
+    fn link(&self, lines: &mut Lines, link: &chatterino_core::links::Link, color: Color32) {
+        if !link.prefix.is_empty() {
+            self.text(lines, &link.prefix, color, false);
+        }
+        let url = Some(ElementLink::Url(link.url.clone()));
+        self.text_with_link(
+            lines,
+            &link.lowercase,
+            LINK_COLOR,
+            link.suffix.is_empty(),
+            url,
+        );
+        if !link.suffix.is_empty() {
+            self.text(lines, &link.suffix, color, true);
         }
     }
 
@@ -446,6 +891,7 @@ impl LayoutCtx<'_> {
         for word in words {
             match word {
                 Word::Text(t) => self.text(lines, t, color, true),
+                Word::Link(link) => self.link(lines, link, color),
                 Word::Emote {
                     emote,
                     layers,
@@ -473,11 +919,25 @@ impl LayoutCtx<'_> {
                         self.text(lines, &emote.name, color, *trailing_space);
                         continue;
                     }
+                    // A layered emote gets a submenu per distinct emote.
+                    let menu = if layers.is_empty() {
+                        vec![ImageMenu::emote(None, emote)]
+                    } else {
+                        let mut menu: Vec<ImageMenu> = Vec::new();
+                        for e in std::iter::once(emote).chain(layers) {
+                            let item = ImageMenu::emote(Some(e.name.clone()), e);
+                            if !menu.contains(&item) {
+                                menu.push(item);
+                            }
+                        }
+                        menu
+                    };
                     let item = Item::Image {
                         rect: Rect::NOTHING,
                         layers: drawn,
                         tooltip,
                         dim,
+                        menu,
                     };
                     lines.add(size, true, *trailing_space, item);
                 }
@@ -514,10 +974,11 @@ fn show_tooltip(ctx: &egui::Context, images: &mut ImageStore, pointer: Pos2, too
         });
 }
 
-fn text_item(galley: Arc<Galley>) -> Item {
+fn text_item(galley: Arc<Galley>, link: Option<ElementLink>) -> Item {
     Item::Text {
         pos: Pos2::ZERO,
         galley,
+        link,
     }
 }
 
@@ -546,10 +1007,42 @@ fn rgb([r, g, b]: Rgb) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
+fn rgba(c: Rgba) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r, c.g, c.b, c.a)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use chatterino_twitch::Badge;
+
+    #[test]
+    fn finds_twitch_channels_in_links() {
+        let f = twitch_channel_from_url;
+        assert_eq!(f("https://www.twitch.tv/Forsen").as_deref(), Some("Forsen"));
+        assert_eq!(
+            f("http://twitch.tv/popout/pajlada/chat").as_deref(),
+            Some("pajlada")
+        );
+        assert_eq!(f("http://go.twitch.tv/xqc?x").as_deref(), Some("xqc"));
+        assert_eq!(f("https://twitch.tv/directory"), None);
+        assert_eq!(f("https://twitch.tv/ab"), None);
+        assert_eq!(f("https://twitch.tv.evil.com/forsen"), None);
+        assert_eq!(f("https://youtube.com/forsen"), None);
+    }
+
+    #[test]
+    fn copies_message_text() {
+        let mut msg = Message::system("see (Chatterino.COM/x), ok");
+        assert_eq!(copy_text(&msg, false), "see (chatterino.com/x), ok");
+        msg.kind = MessageKind::Chat;
+        msg.display_name = "Pajlada".into();
+        let full = copy_text(&msg, true);
+        assert!(
+            full.ends_with(" Pajlada: see (chatterino.com/x), ok"),
+            "{full}"
+        );
+    }
 
     #[test]
     fn sub_badge_tooltips_show_months_and_tier() {

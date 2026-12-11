@@ -10,7 +10,7 @@ use chatterino_core::layout::{
     Direction, Ids, Rect, ResizeHandle, Split, SplitId, SplitTree, Tab, Window, WindowLayout,
 };
 use chatterino_core::send::{SendLimiter, SendRefused, prepare_message};
-use chatterino_core::{Channel, ChatState, Message};
+use chatterino_core::{Channel, ChatState, MENTIONS_CHANNEL, Message, WHISPERS_CHANNEL};
 use chatterino_providers::twitch::HelixAuth;
 use chatterino_twitch::{
     ClientConfig, ClientEvent, Credentials, RoomState, TwitchClient, TwitchEvent,
@@ -19,16 +19,22 @@ use eframe::egui::{self, Align2, FontId, Sense, vec2};
 use tokio::runtime::Handle;
 
 use crate::accounts::{self, Account};
-use crate::chat_view::ChatView;
+use crate::chat_view::{ChatAction, ChatView};
 use crate::emotes::EmoteLoader;
 use crate::images::ImageStore;
+use crate::settings_dialog::view::PageContext;
+use crate::settings_dialog::{Preference, SettingsDialog};
 use crate::split_input::{InputAction, SplitInput};
+use chatterino_settings::{Settings, keys};
 use commands::{CommandContext, Commands};
 
 const TABS_KEY: &str = "tabs";
-/// Chatterino's `/behaviour/allowDuplicateMessages` setting, default on.
-/// Becomes a real setting with the settings store.
-const ALLOW_DUPLICATE_MESSAGES: bool = true;
+/// Highlight settings, in Chatterino's JSON format
+/// (`/highlighting/highlights2` and `/highlighting/blacklist`). Moves to
+/// the settings store once it is wired into the app.
+const HIGHLIGHTS_KEY: &str = "highlighting";
+/// Ignored phrases (`/ignore/phrases`), likewise until the settings store.
+const IGNORE_PHRASES_KEY: &str = "ignore/phrases";
 /// `WindowManager::WINDOW_LAYOUT_FILENAME`.
 const WINDOW_LAYOUT_FILENAME: &str = "window-layout.json";
 const HEADER_HEIGHT: f32 = 26.0;
@@ -78,6 +84,8 @@ struct ChannelDialog {
     /// A new split is removed again if the dialog is cancelled.
     new_split: bool,
     text: String,
+    /// `twitch`, `whispers` or `mentions`: the dialog's channel types.
+    kind: &'static str,
     /// Frames the dialog has been shown. The field asks for focus for the
     /// first few: the window's first frame is an invisible sizing pass.
     frames: u8,
@@ -88,6 +96,7 @@ enum SplitAction {
     Close(SplitId),
     ChangeChannel(SplitId),
     AddSibling(SplitId),
+    Chat(SplitId, ChatAction),
 }
 
 pub struct ChatterinoApp {
@@ -116,6 +125,11 @@ pub struct ChatterinoApp {
     focused: Option<SplitId>,
     channel_dialog: Option<ChannelDialog>,
     dragging: Option<ResizeHandle>,
+    /// Every setting, saved in `settings.json` next to the layout.
+    settings: Settings,
+    settings_dialog: SettingsDialog,
+    /// The Helix API as the current account (`getHelix()`).
+    helix: chatterino_helix::Helix,
 }
 
 impl ChatterinoApp {
@@ -135,10 +149,24 @@ impl ChatterinoApp {
 
         let (client, events) = start_client(&runtime, &cc.egui_ctx, account.as_ref());
         let http = chatterino_providers::http_client();
+        let helix = chatterino_helix::Helix::new(http.clone());
+        update_helix(&helix, account.as_ref());
         let images = ImageStore::new(runtime.clone(), http.clone(), cc.egui_ctx.clone());
         let mut emotes = EmoteLoader::new(runtime.clone(), http, cc.egui_ctx.clone());
         emotes.set_auth(account.as_ref().and_then(helix_auth));
         emotes.load_globals();
+
+        egui_extras::install_image_loaders(&cc.egui_ctx);
+        let settings = match settings_dir() {
+            Some(dir) => {
+                let (settings, err) = Settings::load(&dir);
+                if let Some(err) = err {
+                    tracing::warn!("settings.json: {err}");
+                }
+                settings
+            }
+            None => Settings::in_memory(),
+        };
 
         let mut ids = Ids::default();
         let layout_path = settings_dir().map(|d| d.join(WINDOW_LAYOUT_FILENAME));
@@ -168,9 +196,22 @@ impl ChatterinoApp {
             client,
             events,
             account,
-            state: ChatState {
-                status: "Connecting...".to_owned(),
-                ..ChatState::default()
+            state: {
+                let mut state = ChatState::default();
+                state.status = "Connecting...".to_owned();
+                state.set_ignores(chatterino_core::ignores::IgnoreSettings {
+                    phrases: cc
+                        .storage
+                        .and_then(|s| eframe::get_value(s, IGNORE_PHRASES_KEY))
+                        .unwrap_or_default(),
+                    ..Default::default()
+                });
+                state.set_highlight_settings(
+                    cc.storage
+                        .and_then(|s| eframe::get_value(s, HIGHLIGHTS_KEY))
+                        .unwrap_or_default(),
+                );
+                state
             },
             login: LoginDialog::default(),
             limiter: SendLimiter::default(),
@@ -186,6 +227,9 @@ impl ChatterinoApp {
             focused: None,
             channel_dialog: None,
             dragging: None,
+            settings,
+            settings_dialog: SettingsDialog::default(),
+            helix,
         };
         app.sync_channels();
         app
@@ -197,6 +241,7 @@ impl ChatterinoApp {
         self.client = client;
         self.events = events;
         self.emotes.set_auth(account.as_ref().and_then(helix_auth));
+        update_helix(&self.helix, account.as_ref());
         self.account = account;
         self.state.connected = false;
         self.state.status = "Connecting...".to_owned();
@@ -507,16 +552,19 @@ impl ChatterinoApp {
     }
 
     fn open_channel_dialog(&mut self, split: SplitId, title: &'static str, new_split: bool) {
-        let text = self
-            .find_split(split)
-            .filter(|_| !new_split)
-            .map(|s| s.channel.clone())
-            .unwrap_or_default();
+        let current = self.find_split(split).filter(|_| !new_split);
+        let text = current.map(|s| s.channel.clone()).unwrap_or_default();
+        let kind = match current.map(|s| s.kind.as_str()) {
+            Some("whispers") => "whispers",
+            Some("mentions") => "mentions",
+            _ => "twitch",
+        };
         self.channel_dialog = Some(ChannelDialog {
             split,
             title,
             new_split,
             text,
+            kind,
             frames: 0,
         });
     }
@@ -572,13 +620,22 @@ impl ChatterinoApp {
             .resizable(false)
             .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
             .show(&self.ctx, |ui| {
-                ui.label("Twitch channel:");
-                let field = ui.add(
+                // SelectChannelDialog's Twitch page: a channel, or one of
+                // the special channels.
+                ui.radio_value(&mut dialog.kind, "twitch", "Channel");
+                let field = ui.add_enabled(
+                    dialog.kind == "twitch",
                     egui::TextEdit::singleline(&mut dialog.text)
                         .hint_text("channel name")
                         .desired_width(220.0),
                 );
-                if dialog.frames < 3 {
+                ui.radio_value(&mut dialog.kind, "whispers", "Whispers")
+                    .on_hover_text(
+                        "Shows the whispers that you receive while Chatterino is running.",
+                    );
+                ui.radio_value(&mut dialog.kind, "mentions", "Mentions")
+                    .on_hover_text("Shows all the messages that highlight you from any channel.");
+                if dialog.frames < 3 && dialog.kind == "twitch" {
                     field.request_focus();
                     dialog.frames += 1;
                 }
@@ -602,7 +659,13 @@ impl ChatterinoApp {
         };
         let dialog = self.channel_dialog.take().expect("open");
         let name = dialog.text.trim().trim_start_matches('#').to_lowercase();
-        if ok && !name.is_empty() && !name.contains(char::is_whitespace) {
+        if ok && dialog.kind != "twitch" {
+            if let Some(split) = self.split_mut(dialog.split) {
+                split.kind = dialog.kind.to_owned();
+                split.channel = String::new();
+            }
+            self.sync_channels();
+        } else if ok && !name.is_empty() && !name.contains(char::is_whitespace) {
             if let Some(split) = self.split_mut(dialog.split) {
                 split.kind = "twitch".to_owned();
                 split.channel = name;
@@ -643,6 +706,10 @@ impl ChatterinoApp {
         let Some(channel) = self.state.channel_mut(channel_name) else {
             return;
         };
+        if channel.is_special() {
+            // TODO: `/w` from the whispers split, with the commands port.
+            return;
+        }
         let Some(login) = self.account.as_ref().map(|a| &a.login) else {
             if !message.is_empty() {
                 channel.push(Message::system(
@@ -656,7 +723,7 @@ impl ChatterinoApp {
             message,
             &channel.last_sent_message,
             high_rate_limit,
-            ALLOW_DUPLICATE_MESSAGES,
+            self.settings.get(&keys::ALLOW_DUPLICATE_MESSAGES),
         );
         if text.is_empty() {
             return;
@@ -675,6 +742,59 @@ impl ChatterinoApp {
         }
     }
 
+    /// What a click in a split's messages asked for.
+    fn chat_action(&mut self, split: SplitId, action: ChatAction) {
+        match action {
+            // The user card comes with the UserInfoPopup port.
+            ChatAction::OpenUserCard { .. } => {}
+            ChatAction::Mention(user) => {
+                // formatUserMention with mentionUsersWithComma (on by
+                // default): a comma when the mention is the first word.
+                let input = &mut self.inputs.entry(split).or_default().text;
+                let first_word = input.trim().is_empty();
+                if !input.is_empty() && !input.ends_with(' ') {
+                    input.push(' ');
+                }
+                input.push('@');
+                input.push_str(&user);
+                if first_word {
+                    input.push(',');
+                }
+                input.push(' ');
+            }
+            ChatAction::Whisper(user) => {
+                let input = &mut self.inputs.entry(split).or_default().text;
+                input.push_str(&format!("/w {user} "));
+            }
+            // Split::openSplitRequested: SplitContainer::appendNewSplit.
+            ChatAction::OpenChannel {
+                name,
+                new_tab: false,
+            } => {
+                let id = self.ids.next_id();
+                self.selected_tree()
+                    .insert(Split::twitch(id, &name), None, Direction::Right);
+                self.focused = Some(id);
+                self.sync_channels();
+            }
+            // Split::joinChannelInNewTab
+            ChatAction::OpenChannel {
+                name,
+                new_tab: true,
+            } => {
+                let window = self.layout.main_window_mut();
+                window.tabs.push(Tab::new(SplitTree::default()));
+                let index = window.tabs.len() - 1;
+                self.select_tab(index);
+                let id = self.ids.next_id();
+                self.selected_tree()
+                    .insert(Split::twitch(id, &name), None, Direction::Right);
+                self.focused = Some(id);
+                self.sync_channels();
+            }
+        }
+    }
+
     /// The notebook's tab row, with the account button on the right.
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
         let mut select = None;
@@ -682,7 +802,24 @@ impl ChatterinoApp {
         let mut add = false;
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                self.account_button(ui);
+                // The notebook's preferences button
+                // (`/appearance/hidePreferencesButton`).
+                if !self.settings.get(&keys::HIDE_PREFERENCES_BUTTON)
+                    && ui
+                        .add(
+                            egui::Button::image(egui::include_image!(
+                                "../../../resources/buttons/settings-darkMode.svg"
+                            ))
+                            .frame(false),
+                        )
+                        .on_hover_text("Settings")
+                        .clicked()
+                {
+                    self.open_settings(Preference::None);
+                }
+                if !self.settings.get(&keys::HIDE_USER_BUTTON) {
+                    self.account_button(ui);
+                }
                 ui.with_layout(
                     egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
                     |ui| {
@@ -793,6 +930,7 @@ impl ChatterinoApp {
                     self.open_channel_dialog(id, "Change channel", false)
                 }
                 SplitAction::AddSibling(id) => self.append_new_split(Some(id)),
+                SplitAction::Chat(id, chat) => self.chat_action(id, chat),
             }
         }
     }
@@ -805,7 +943,11 @@ impl ChatterinoApp {
         rect: egui::Rect,
     ) -> Option<SplitAction> {
         let split = self.find_split(id)?.clone();
-        let channel_name = split.twitch_channel().map(|c| Channel::new(c).name);
+        let channel_name = match split.kind.as_str() {
+            "mentions" => Some(MENTIONS_CHANNEL.to_owned()),
+            "whispers" => Some(WHISPERS_CHANNEL.to_owned()),
+            _ => split.twitch_channel().map(|c| Channel::new(c).name),
+        };
         let mut action = None;
         let focused = self.focused == Some(id);
 
@@ -902,7 +1044,9 @@ impl ChatterinoApp {
             egui::pos2(rect.min.x + 4.0, rect.max.y - INPUT_HEIGHT + 3.0),
             egui::pos2(rect.max.x - 4.0, rect.max.y - 3.0),
         );
-        let hint = if self.account.is_some() {
+        let hint = if name.starts_with('/') {
+            String::new()
+        } else if self.account.is_some() {
             format!("Send message to #{name}")
         } else {
             "Read-only (not logged in)".to_owned()
@@ -934,7 +1078,7 @@ impl ChatterinoApp {
                     .id_salt(("split-chat", id)),
             );
             chat_ui.set_clip_rect(chat_rect);
-            self.chat_view.show(
+            let chat_actions = self.chat_view.show(
                 &mut chat_ui,
                 id,
                 channel,
@@ -942,6 +1086,9 @@ impl ChatterinoApp {
                 &self.emotes.badges,
                 self.emotes.badge_generation,
             );
+            if let Some(chat) = chat_actions.into_iter().next() {
+                action = Some(SplitAction::Chat(id, chat));
+            }
         }
         action
     }
@@ -953,6 +1100,12 @@ impl ChatterinoApp {
                 .account
                 .as_ref()
                 .is_some_and(|a| a.login.eq_ignore_ascii_case(&channel.name))
+    }
+
+    /// `SettingsDialog::showDialog`.
+    fn open_settings(&mut self, preference: Preference) {
+        self.settings_dialog
+            .show_dialog(&mut self.settings, preference);
     }
 
     /// `WindowManager::save`, whenever the layout changed.
@@ -989,10 +1142,34 @@ impl eframe::App for ChatterinoApp {
             }
             self.state.apply(&event);
         }
+        // MessageBuilder::triggerHighlights -> WindowManager::sendAlert:
+        // flash the taskbar. Sounds come with the sound backend.
+        if self.state.alerts.drain(..).any(|a| a.window_alert) {
+            self.ctx
+                .send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                    egui::UserAttentionType::Informational,
+                ));
+        }
         self.images.poll();
         self.emotes.poll(&mut self.state);
         self.login_window();
         self.channel_dialog_window();
+        // Ctrl+P: the default "openSettings" window hotkey.
+        if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::P)) {
+            self.open_settings(Preference::None);
+        }
+        let page_ctx = PageContext {
+            app_data_dir: settings_dir().and_then(|d| d.parent().map(PathBuf::from)),
+            cache_dir: settings_dir().and_then(|d| d.parent().map(|p| p.join("Cache"))),
+            font_label: format!(
+                "{}, {}pt",
+                self.settings.get(&keys::CHAT_FONT_FAMILY),
+                self.settings.get(&keys::CHAT_FONT_SIZE)
+            ),
+        };
+        let ctx = ui.ctx().clone();
+        self.settings_dialog
+            .show(&ctx, &mut self.settings, &page_ctx);
 
         egui::Panel::top("tabs").show(ui, |ui| self.tab_bar(ui));
         egui::CentralPanel::default()
@@ -1007,7 +1184,10 @@ impl eframe::App for ChatterinoApp {
             account: self.account.as_ref().map(|a| a.login.clone()),
         };
         eframe::set_value(storage, TABS_KEY, &saved);
+        eframe::set_value(storage, HIGHLIGHTS_KEY, self.state.highlight_settings());
+        eframe::set_value(storage, IGNORE_PHRASES_KEY, &self.state.ignores().phrases);
         self.save_layout();
+        self.settings.save();
     }
 
     fn auto_save_interval(&self) -> std::time::Duration {
@@ -1093,6 +1273,15 @@ fn write_atomically(path: &PathBuf, contents: &str) -> std::io::Result<()> {
 }
 
 /// Helix calls need the client ID the token was made for.
+/// `Helix::update` with the account's client ID and token; anonymous
+/// clears them.
+fn update_helix(helix: &chatterino_helix::Helix, account: Option<&Account>) {
+    match account {
+        Some(a) => helix.update(&a.client_id, &a.token),
+        None => helix.update("", ""),
+    }
+}
+
 fn helix_auth(account: &Account) -> Option<HelixAuth> {
     (!account.client_id.is_empty()).then(|| HelixAuth {
         client_id: account.client_id.clone(),
