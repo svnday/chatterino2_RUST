@@ -61,14 +61,6 @@ pub const BUILT_IN: [(&str, &str); 4] = [
 /// `Theme::fallbackTheme`: Dark.
 pub const FALLBACK: &str = "Dark";
 
-/// `/appearance/theme/name` and its default.
-pub const SETTING_NAME: &str = "/appearance/theme/name";
-pub const DEFAULT_NAME: &str = "Dark";
-/// `/appearance/theme/lightSystem` and `/appearance/theme/darkSystem`:
-/// the themes used when the theme is "System".
-pub const DEFAULT_LIGHT_SYSTEM: &str = "Light";
-pub const DEFAULT_DARK_SYSTEM: &str = "Dark";
-
 /// `Theme::AUTO_RELOAD_INTERVAL_MS`.
 pub const AUTO_RELOAD_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 

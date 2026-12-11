@@ -15,6 +15,7 @@ use chatterino_core::theme::{self, AutoReload, Theme, ThemeDescriptor, available
 use chatterino_core::{Channel, ChatState, MENTIONS_CHANNEL, Message, WHISPERS_CHANNEL};
 use chatterino_providers::cache::DiskCache;
 use chatterino_providers::twitch::HelixAuth;
+use chatterino_settings::{Settings, keys};
 use chatterino_twitch::{
     ClientConfig, ClientEvent, Credentials, RoomState, TwitchClient, TwitchEvent,
 };
@@ -35,7 +36,6 @@ use crate::user_card::{CardAction, CardEnv, UserCards};
 use chatterino_core::highlights::HighlightSettings;
 use chatterino_core::ignores::{IgnoreSettings, ShowBlockedUsersMessages};
 use chatterino_core::split_header::{self, HeaderSettings};
-use chatterino_settings::{Settings, keys};
 use commands::{CommandContext, Commands};
 
 const TABS_KEY: &str = "tabs";
@@ -459,20 +459,25 @@ impl ChatterinoApp {
         app
     }
 
+    /// The settings file, read-only, until the app holds a settings
+    /// store of its own.
+    fn read_settings() -> (Option<Paths>, Settings) {
+        let paths = Paths::new(None).ok();
+        let settings = match &paths {
+            Some(p) => Settings::load(&p.settings).0,
+            None => Settings::in_memory(),
+        };
+        (paths, settings)
+    }
+
     /// `Theme::update`: loads the theme named in the settings (or the
     /// light/dark system theme for "System") and applies it.
     pub fn load_theme(&mut self) {
-        let paths = Paths::new(None).ok();
+        let (paths, settings) = Self::read_settings();
         self.themes = available_themes(paths.as_ref().map(|p| p.themes.as_path()));
-        let setting = |key: &str, default: &str| {
-            paths
-                .as_ref()
-                .and_then(|p| read_setting(&p.settings, key))
-                .unwrap_or_else(|| default.to_owned())
-        };
-        let name = setting(theme::SETTING_NAME, theme::DEFAULT_NAME);
-        let light = setting("/appearance/theme/lightSystem", theme::DEFAULT_LIGHT_SYSTEM);
-        let dark = setting("/appearance/theme/darkSystem", theme::DEFAULT_DARK_SYSTEM);
+        let name = settings.get(&keys::THEME_NAME);
+        let light = settings.get(&keys::LIGHT_SYSTEM_THEME_NAME);
+        let dark = settings.get(&keys::DARK_SYSTEM_THEME_NAME);
         let os_light = self.ctx.system_theme().map(|t| t == egui::Theme::Light);
         let key = theme::current_key(&name, &light, &dark, os_light).to_owned();
         self.set_theme(Theme::load(&key, &self.themes));
@@ -481,28 +486,27 @@ impl ChatterinoApp {
     /// Installs the chat font and applies the `uiScale` zoom and the
     /// always-on-top setting.
     pub fn load_appearance(&mut self) {
-        let paths = Paths::new(None).ok();
-        let settings_dir = paths.as_ref().map(|p| p.settings.as_path());
-        let fonts = fonts::install(&self.ctx, font_settings(settings_dir));
+        let (_, settings) = Self::read_settings();
+        let fonts = fonts::install(
+            &self.ctx,
+            FontSettings {
+                family: settings.get(&keys::CHAT_FONT_FAMILY),
+                size: settings.get(&keys::CHAT_FONT_SIZE),
+                weight: settings.get(&keys::CHAT_FONT_WEIGHT),
+                bold_scale: settings.get(&keys::BOLD_SCALE),
+            },
+        );
         self.chat_view.set_fonts(fonts);
-        let zoom = settings_dir
-            .and_then(|d| read_setting_value(d, "/appearance/uiScale2"))
-            .and_then(|v| v.as_f64())
-            .map_or(1.0, |z| z as f32)
-            .clamp(fonts::MIN_ZOOM, fonts::MAX_ZOOM);
         self.ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        self.ctx
+            .set_zoom_factor(chatterino_settings::clamped_ui_scale(&settings));
         // `BaseWindow::setTopMost` from `/appearance/windowAlwaysOnTop`.
-        let top_most = settings_dir
-            .and_then(|d| read_setting_value(d, "/appearance/windowAlwaysOnTop"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        if top_most {
+        if settings.get(&keys::WINDOW_TOP_MOST) {
             self.ctx
                 .send_viewport_cmd(egui::ViewportCommand::WindowLevel(
                     egui::WindowLevel::AlwaysOnTop,
                 ));
         }
-        self.ctx.set_zoom_factor(zoom);
     }
 
     /// `/c2-theme-autoreload`: re-reads the theme file every 500 ms.
@@ -2209,7 +2213,10 @@ fn completion_settings(settings: &Settings) -> chatterino_core::completion::Comp
 /// in `RunGui.cpp`.
 fn disk_cache(runtime: &Handle) -> DiskCache {
     let dir = match Paths::new(None) {
-        Ok(paths) => paths.cache_directory(""),
+        Ok(paths) => {
+            let settings = Settings::load(&paths.settings).0;
+            paths.cache_directory(&settings.get(&keys::CACHE_PATH))
+        }
         Err(err) => {
             tracing::warn!(%err, "no app data folder; caching in the temp folder");
             std::env::temp_dir().join("chatterino-rust-cache")
@@ -2262,42 +2269,6 @@ fn window_title(login: Option<&str>) -> String {
         }
     }
     title
-}
-
-/// One string from `settings.json` by its C++ path (`/appearance/theme/name`).
-/// Read directly until the app is wired to the settings store.
-fn read_setting(settings_dir: &std::path::Path, path: &str) -> Option<String> {
-    read_setting_value(settings_dir, path)?
-        .as_str()
-        .map(str::to_owned)
-}
-
-fn read_setting_value(settings_dir: &std::path::Path, path: &str) -> Option<serde_json::Value> {
-    let text = std::fs::read_to_string(settings_dir.join("settings.json")).ok()?;
-    let root: serde_json::Value = serde_json::from_str(&text).ok()?;
-    root.pointer(path).cloned()
-}
-
-/// The font settings from `settings.json`, with the C++ defaults.
-fn font_settings(settings_dir: Option<&std::path::Path>) -> FontSettings {
-    let mut fonts = FontSettings::default();
-    let Some(dir) = settings_dir else {
-        return fonts;
-    };
-    if let Some(family) = read_setting(dir, "/appearance/currentFontFamily") {
-        fonts.family = family;
-    }
-    let number = |key| read_setting_value(dir, key).and_then(|v| v.as_f64());
-    if let Some(size) = number("/appearance/currentFontSize") {
-        fonts.size = size as i32;
-    }
-    if let Some(weight) = number("/appearance/currentFontWeight") {
-        fonts.weight = weight as i32;
-    }
-    if let Some(bold) = number("/appearance/boldScale") {
-        fonts.bold_scale = bold as f32;
-    }
-    fonts
 }
 
 /// egui's own widgets in the theme's colors: the window and tab colors for
