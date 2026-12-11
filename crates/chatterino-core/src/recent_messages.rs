@@ -13,7 +13,8 @@ use chatterino_twitch::TwitchEvent;
 use chatterino_twitch::irc::IrcMessage;
 use chrono::{DateTime, Local, NaiveDate, TimeZone, Utc};
 
-use crate::{Channel, Message, MessageKind};
+use crate::ignores::IgnoreSettings;
+use crate::{Channel, ChatState, HighlightController, Highlighter, Message, MessageKind};
 
 /// `recentmessages::DEFAULT_API_URL`; `%1` is the channel login.
 pub const DEFAULT_API_URL: &str = "https://recent-messages.robotty.de/api/v2/recent-messages/%1";
@@ -215,6 +216,24 @@ impl Channel {
     /// way live ones are built, marked as history, with a date line
     /// whenever the day changes.
     pub fn build_recent_messages(&mut self, lines: &[IrcMessage]) -> Vec<Message> {
+        let (none, ignores) = (HighlightController::default(), IgnoreSettings::default());
+        let highlighter = Highlighter {
+            controller: &none,
+            ignores: &ignores,
+            login: None,
+        };
+        self.build_recent_messages_highlighted(lines, &highlighter)
+    }
+
+    /// Like [`Channel::build_recent_messages`], running highlights and
+    /// ignores on the history the way live messages get them
+    /// (`buildRecentMessages` goes through `IrcMessageHandler`). History
+    /// never plays sounds.
+    pub fn build_recent_messages_highlighted(
+        &mut self,
+        lines: &[IrcMessage],
+        highlighter: &Highlighter<'_>,
+    ) -> Vec<Message> {
         // Build into a scratch channel so CLEARCHAT and CLEARMSG in the
         // history apply to the history.
         let mut scratch = Channel::with_limit(&self.name, usize::MAX);
@@ -241,7 +260,11 @@ impl Channel {
                     scratch.push(msg);
                 }
             }
-            scratch.apply(&TwitchEvent::from_irc(line.clone()));
+            scratch.apply_highlighted(
+                &TwitchEvent::from_irc(line.clone()),
+                highlighter,
+                &mut Vec::new(),
+            );
         }
         scratch
             .messages
@@ -312,6 +335,35 @@ impl Channel {
         while self.messages.len() > self.limit {
             self.messages.pop_front();
         }
+    }
+}
+
+impl ChatState {
+    /// Builds a channel's history with this state's highlights and
+    /// ignores. `None` if the channel isn't open.
+    pub fn build_recent_messages(
+        &mut self,
+        name: &str,
+        lines: &[IrcMessage],
+    ) -> Option<Vec<Message>> {
+        let highlighter = Highlighter {
+            controller: &self.highlights,
+            ignores: &self.ignores,
+            login: self.login.as_deref(),
+        };
+        let channel = self.channels.iter_mut().find(|c| c.name == name)?;
+        Some(channel.build_recent_messages_highlighted(lines, &highlighter))
+    }
+
+    /// `loadRecentMessages`: highlighted history that asked to show in
+    /// mentions is added to `/mentions` too.
+    pub fn add_history_mentions(&mut self, messages: &[Message]) {
+        let mentions: Vec<Message> = messages
+            .iter()
+            .filter(|m| m.highlighted && m.show_in_mentions)
+            .cloned()
+            .collect();
+        self.mentions.fill_in_missing_messages(mentions);
     }
 }
 
@@ -481,5 +533,24 @@ mod tests {
             .unwrap();
         assert!(req.reconnect && req.jitter);
         assert!(req.url.contains("limit=60&after="), "{}", req.url);
+    }
+
+    #[test]
+    fn history_gets_highlights_and_goes_to_mentions() {
+        let mut state = ChatState::default();
+        state.set_login(Some("me"));
+        state.open("forsen");
+        let lines = vec![
+            IrcMessage::parse(
+                "@id=a;tmi-sent-ts=1000;rm-received-ts=1000 :x!x@x PRIVMSG #forsen :hey me",
+            )
+            .unwrap(),
+        ];
+        let built = state.build_recent_messages("forsen", &lines).unwrap();
+        let msg = built.iter().find(|m| m.text == "hey me").unwrap();
+        assert!(msg.highlighted && msg.show_in_mentions && msg.history);
+        state.add_history_mentions(&built);
+        assert_eq!(state.mentions.messages.len(), 1);
+        assert!(state.build_recent_messages("other", &lines).is_none());
     }
 }

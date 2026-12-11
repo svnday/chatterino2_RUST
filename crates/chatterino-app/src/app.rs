@@ -1183,6 +1183,7 @@ impl ChatterinoApp {
 
 impl eframe::App for ChatterinoApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.chat_view.fade_history = self.settings.get(&keys::FADE_MESSAGE_HISTORY);
         while let Ok(event) = self.events.try_recv() {
             if let ClientEvent::AuthFailed { .. } = &event {
                 // The saved token stopped working (revoked or expired).
