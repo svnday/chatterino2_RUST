@@ -1,0 +1,315 @@
+//! The chat model behind the Chatterino UI.
+//!
+//! This crate turns Twitch events into per-channel message history the UI
+//! can draw. It does no networking and no drawing, so it is easy to test.
+
+pub mod color;
+mod message;
+
+use std::collections::VecDeque;
+
+use chatterino_twitch::{ClientEvent, RoomState, TwitchEvent};
+
+pub use message::{Message, MessageKind, Rgb};
+
+/// How many messages a channel keeps. Chatterino's default.
+pub const DEFAULT_MESSAGE_LIMIT: usize = 1000;
+
+/// One joined channel and its message history.
+#[derive(Debug, Clone)]
+pub struct Channel {
+    /// Channel login, lowercase, without `#`.
+    pub name: String,
+    pub messages: VecDeque<Message>,
+    pub room_state: RoomState,
+    limit: usize,
+}
+
+impl Channel {
+    pub fn new(name: &str) -> Self {
+        Self::with_limit(name, DEFAULT_MESSAGE_LIMIT)
+    }
+
+    pub fn with_limit(name: &str, limit: usize) -> Self {
+        let name = name.trim().trim_start_matches('#').to_lowercase();
+        Self {
+            room_state: RoomState {
+                channel: name.clone(),
+                ..RoomState::default()
+            },
+            name,
+            messages: VecDeque::new(),
+            limit: limit.max(1),
+        }
+    }
+
+    pub fn push(&mut self, message: Message) {
+        if self.messages.len() == self.limit {
+            self.messages.pop_front();
+        }
+        self.messages.push_back(message);
+    }
+
+    /// Applies a Twitch event addressed to this channel. Returns `false` if
+    /// the event is for another channel or isn't shown.
+    pub fn apply(&mut self, event: &TwitchEvent) -> bool {
+        match event {
+            TwitchEvent::Message(m) if m.channel == self.name => {
+                self.push(Message::from_chat(m));
+            }
+            TwitchEvent::UserNotice(n) if n.channel == self.name => {
+                if !n.system_message.is_empty() {
+                    self.push(Message::system(&n.system_message));
+                }
+                if let Some(m) = &n.message {
+                    let mut msg = Message::from_chat(m);
+                    msg.highlighted = true;
+                    self.push(msg);
+                }
+            }
+            TwitchEvent::Notice {
+                channel: Some(c),
+                text,
+                ..
+            } if *c == self.name => {
+                self.push(Message::system(text));
+            }
+            TwitchEvent::RoomState(s) if s.channel == self.name => {
+                merge_room_state(&mut self.room_state, s);
+                return false;
+            }
+            TwitchEvent::ClearChat {
+                channel,
+                target_login,
+                duration_secs,
+                ..
+            } if *channel == self.name => match target_login {
+                Some(user) => {
+                    for msg in self.messages.iter_mut() {
+                        if msg.sender_login.as_deref() == Some(user.as_str()) {
+                            msg.disabled = true;
+                        }
+                    }
+                    let text = match duration_secs {
+                        Some(secs) => {
+                            format!("{user} has been timed out for {}.", format_duration(*secs))
+                        }
+                        None => format!("{user} has been permanently banned."),
+                    };
+                    self.push(Message::system(&text));
+                }
+                None => self.push(Message::system("Chat has been cleared by a moderator.")),
+            },
+            TwitchEvent::ClearMsg {
+                channel,
+                target_message_id,
+                ..
+            } if *channel == self.name => {
+                if let Some(msg) = self
+                    .messages
+                    .iter_mut()
+                    .find(|m| m.id.as_deref() == Some(target_message_id.as_str()))
+                {
+                    msg.disabled = true;
+                    msg.deleted = true;
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+fn merge_room_state(state: &mut RoomState, update: &RoomState) {
+    if update.room_id.is_some() {
+        state.room_id.clone_from(&update.room_id);
+    }
+    macro_rules! merge {
+        ($($field:ident),*) => {$(
+            if update.$field.is_some() {
+                state.$field = update.$field;
+            }
+        )*};
+    }
+    merge!(emote_only, followers_only, r9k, slow, subs_only);
+}
+
+/// Formats a timeout length the way Chatterino does: `10m`, `1h 30m`, `7d`.
+pub fn format_duration(secs: u64) -> String {
+    const UNITS: [(u64, &str); 4] = [(86_400, "d"), (3_600, "h"), (60, "m"), (1, "s")];
+    if secs == 0 {
+        return "0s".into();
+    }
+    let mut rest = secs;
+    let parts: Vec<String> = UNITS
+        .iter()
+        .filter_map(|&(size, unit)| {
+            let n = rest / size;
+            rest %= size;
+            (n > 0).then(|| format!("{n}{unit}"))
+        })
+        .collect();
+    parts.join(" ")
+}
+
+/// Every open channel, plus connection status, fed from client events.
+#[derive(Debug, Default)]
+pub struct ChatState {
+    pub channels: Vec<Channel>,
+    /// The connection status line, e.g. "Connected as justinfan123".
+    pub status: String,
+    pub connected: bool,
+}
+
+impl ChatState {
+    pub fn channel(&self, name: &str) -> Option<&Channel> {
+        self.channels.iter().find(|c| c.name == name)
+    }
+
+    /// Adds a channel if it isn't open yet. Returns its index.
+    pub fn open(&mut self, name: &str) -> usize {
+        let channel = Channel::new(name);
+        if let Some(i) = self.channels.iter().position(|c| c.name == channel.name) {
+            return i;
+        }
+        self.channels.push(channel);
+        self.channels.len() - 1
+    }
+
+    pub fn close(&mut self, index: usize) -> Option<Channel> {
+        (index < self.channels.len()).then(|| self.channels.remove(index))
+    }
+
+    /// Applies a client event to the matching channels.
+    pub fn apply(&mut self, event: &ClientEvent) {
+        match event {
+            ClientEvent::Connected { login } => {
+                self.connected = true;
+                self.status = format!("Connected as {login}");
+                for channel in &mut self.channels {
+                    channel.push(Message::system("Connected."));
+                }
+            }
+            ClientEvent::Disconnected { reason, retry_in } => {
+                if self.connected {
+                    for channel in &mut self.channels {
+                        channel.push(Message::system("Disconnected. Reconnecting..."));
+                    }
+                }
+                self.connected = false;
+                self.status = format!(
+                    "Disconnected ({reason}), retrying in {}s",
+                    retry_in.as_secs().max(1)
+                );
+            }
+            ClientEvent::AuthFailed { reason } => {
+                self.connected = false;
+                self.status = format!("Login failed: {reason}");
+                for channel in &mut self.channels {
+                    channel.push(Message::system(&format!("Login failed: {reason}")));
+                }
+            }
+            ClientEvent::Event(event) => {
+                for channel in &mut self.channels {
+                    channel.apply(event);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chatterino_twitch::irc::IrcMessage;
+    use std::time::Duration;
+
+    fn event(line: &str) -> TwitchEvent {
+        TwitchEvent::from_irc(IrcMessage::parse(line).unwrap())
+    }
+
+    #[test]
+    fn keeps_only_the_last_messages() {
+        let mut channel = Channel::with_limit("chan", 3);
+        for i in 0..5 {
+            channel.push(Message::system(&i.to_string()));
+        }
+        let texts: Vec<_> = channel.messages.iter().map(|m| m.text.as_str()).collect();
+        assert_eq!(texts, ["2", "3", "4"]);
+    }
+
+    #[test]
+    fn routes_messages_to_their_channel() {
+        let mut state = ChatState::default();
+        state.open("#Forsen");
+        state.open("pajlada");
+        assert_eq!(state.open("forsen"), 0, "no duplicate tabs");
+        state.apply(&ClientEvent::Event(event(":a!a@a PRIVMSG #pajlada :hi")));
+        assert!(state.channel("forsen").unwrap().messages.is_empty());
+        assert_eq!(state.channel("pajlada").unwrap().messages[0].text, "hi");
+    }
+
+    #[test]
+    fn timeouts_grey_out_user_messages() {
+        let mut channel = Channel::new("chan");
+        channel.apply(&event("@id=1 :bad!bad@bad PRIVMSG #chan :spam"));
+        channel.apply(&event("@id=2 :good!good@good PRIVMSG #chan :hello"));
+        channel.apply(&event(
+            "@ban-duration=600 :tmi.twitch.tv CLEARCHAT #chan :bad",
+        ));
+        assert!(channel.messages[0].disabled);
+        assert!(!channel.messages[1].disabled);
+        assert_eq!(channel.messages[2].text, "bad has been timed out for 10m.");
+
+        channel.apply(&event(
+            "@target-msg-id=2 :tmi.twitch.tv CLEARMSG #chan :hello",
+        ));
+        assert!(channel.messages[1].deleted);
+    }
+
+    #[test]
+    fn merges_partial_room_state() {
+        let mut channel = Channel::new("chan");
+        channel.apply(&event(
+            "@emote-only=0;slow=0;subs-only=0;room-id=5 :tmi.twitch.tv ROOMSTATE #chan",
+        ));
+        channel.apply(&event("@slow=30;room-id=5 :tmi.twitch.tv ROOMSTATE #chan"));
+        assert_eq!(channel.room_state.slow, Some(30));
+        assert_eq!(channel.room_state.emote_only, Some(false));
+        assert!(channel.messages.is_empty());
+    }
+
+    #[test]
+    fn user_notices_show_system_text_and_message() {
+        let mut channel = Channel::new("chan");
+        channel.apply(&event(
+            "@msg-id=resub;system-msg=bob\\ssubscribed :tmi.twitch.tv USERNOTICE #chan :hype",
+        ));
+        assert_eq!(channel.messages[0].kind, MessageKind::System);
+        assert_eq!(channel.messages[1].text, "hype");
+        assert!(channel.messages[1].highlighted);
+    }
+
+    #[test]
+    fn connection_events_update_status() {
+        let mut state = ChatState::default();
+        state.open("chan");
+        state.apply(&ClientEvent::Connected { login: "me".into() });
+        assert!(state.connected);
+        state.apply(&ClientEvent::Disconnected {
+            reason: "boom".into(),
+            retry_in: Duration::from_secs(2),
+        });
+        assert!(!state.connected);
+        assert!(state.status.contains("retrying in 2s"));
+        assert_eq!(state.channels[0].messages.len(), 2);
+    }
+
+    #[test]
+    fn formats_durations() {
+        assert_eq!(format_duration(600), "10m");
+        assert_eq!(format_duration(5_400), "1h 30m");
+        assert_eq!(format_duration(1_209_600), "14d");
+        assert_eq!(format_duration(61), "1m 1s");
+    }
+}
