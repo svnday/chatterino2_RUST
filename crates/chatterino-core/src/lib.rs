@@ -5,6 +5,7 @@
 
 pub mod color;
 mod message;
+pub mod send;
 
 use std::collections::VecDeque;
 
@@ -22,6 +23,12 @@ pub struct Channel {
     pub name: String,
     pub messages: VecDeque<Message>,
     pub room_state: RoomState,
+    /// Our own standing here, from `USERSTATE` badges.
+    pub is_mod: bool,
+    pub is_vip: bool,
+    pub is_staff: bool,
+    /// The last message we sent, to get around Twitch's duplicate check.
+    pub last_sent_message: String,
     limit: usize,
 }
 
@@ -39,6 +46,10 @@ impl Channel {
             },
             name,
             messages: VecDeque::new(),
+            is_mod: false,
+            is_vip: false,
+            is_staff: false,
+            last_sent_message: String::new(),
             limit: limit.max(1),
         }
     }
@@ -48,6 +59,12 @@ impl Channel {
             self.messages.pop_front();
         }
         self.messages.push_back(message);
+    }
+
+    /// Whether `login` (the current user) gets the higher chat rate limit
+    /// here: mods, VIPs and the broadcaster. (`TwitchChannel::hasHighRateLimit`.)
+    pub fn has_high_rate_limit(&self, login: &str) -> bool {
+        self.is_mod || self.is_vip || self.name.eq_ignore_ascii_case(login)
     }
 
     /// Applies a Twitch event addressed to this channel. Returns `false` if
@@ -73,6 +90,24 @@ impl Channel {
                 ..
             } if *c == self.name => {
                 self.push(Message::system(text));
+            }
+            TwitchEvent::UserState { channel, raw } if *channel == self.name => {
+                // IrcMessageHandler::handleUserStateMessage
+                if let Some(badges) = raw.tags.get("badges") {
+                    let badges = chatterino_twitch::Badge::parse_list(badges);
+                    let has = |name: &str| badges.iter().any(|b| b.name == name);
+                    self.is_vip = has("vip");
+                    self.is_staff = has("staff");
+                    if has("moderator") || has("lead_moderator") {
+                        self.is_mod = true;
+                    } else if let Some(m) = raw.tags.get("mod") {
+                        // Badges sometimes go missing; the mod tag doesn't.
+                        self.is_mod = m == "1";
+                    }
+                } else if let Some(m) = raw.tags.get("mod") {
+                    self.is_mod = m == "1";
+                }
+                return false;
             }
             TwitchEvent::RoomState(s) if s.channel == self.name => {
                 merge_room_state(&mut self.room_state, s);
@@ -186,14 +221,24 @@ impl ChatState {
             ClientEvent::Connected { login } => {
                 self.connected = true;
                 self.status = format!("Connected as {login}");
+                // TwitchIrcServer::onReadConnected: "reconnected" replaces
+                // a trailing "disconnected", otherwise add "connected".
                 for channel in &mut self.channels {
-                    channel.push(Message::system("Connected."));
+                    match channel.messages.back_mut() {
+                        Some(last) if last.disconnected_marker => {
+                            *last = Message::system("reconnected");
+                        }
+                        _ => channel.push(Message::system("connected")),
+                    }
                 }
             }
             ClientEvent::Disconnected { reason, retry_in } => {
+                // TwitchIrcServer::onDisconnected, once per outage.
                 if self.connected {
                     for channel in &mut self.channels {
-                        channel.push(Message::system("Disconnected. Reconnecting..."));
+                        let mut msg = Message::system("disconnected");
+                        msg.disconnected_marker = true;
+                        channel.push(msg);
                     }
                 }
                 self.connected = false;
@@ -302,7 +347,31 @@ mod tests {
         });
         assert!(!state.connected);
         assert!(state.status.contains("retrying in 2s"));
-        assert_eq!(state.channels[0].messages.len(), 2);
+        let texts = |state: &ChatState| -> Vec<String> {
+            state.channels[0]
+                .messages
+                .iter()
+                .map(|m| m.text.clone())
+                .collect()
+        };
+        assert_eq!(texts(&state), ["connected", "disconnected"]);
+        state.apply(&ClientEvent::Connected { login: "me".into() });
+        assert_eq!(texts(&state), ["connected", "reconnected"]);
+    }
+
+    #[test]
+    fn user_state_sets_our_rate_limit() {
+        let mut channel = Channel::new("chan");
+        assert!(!channel.has_high_rate_limit("me"));
+        assert!(channel.has_high_rate_limit("Chan"), "broadcaster");
+        channel.apply(&event("@badges=vip/1 :tmi.twitch.tv USERSTATE #chan"));
+        assert!(channel.is_vip && channel.has_high_rate_limit("me"));
+        channel.apply(&event(
+            "@badges=moderator/1;mod=1 :tmi.twitch.tv USERSTATE #chan",
+        ));
+        assert!(channel.is_mod && !channel.is_vip);
+        channel.apply(&event("@badges=;mod=0 :tmi.twitch.tv USERSTATE #chan"));
+        assert!(!channel.has_high_rate_limit("me"));
     }
 
     #[test]

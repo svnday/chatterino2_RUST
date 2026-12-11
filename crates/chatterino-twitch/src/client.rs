@@ -3,6 +3,12 @@
 //! The client runs as a tokio task. You talk to it through a cloneable
 //! [`TwitchClient`] handle and receive [`ClientEvent`]s on a channel, which
 //! keeps it easy to drive from a GUI thread.
+//!
+//! Like Chatterino's `TwitchIrcServer`, a logged-in client opens two
+//! connections: a read connection that joins channels and receives chat, and
+//! a write connection that only sends. Twitch delivers our own messages to
+//! the read connection like anyone else's, with our real badges, color and
+//! emotes, so the UI never has to fake them.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::time::Duration;
@@ -45,9 +51,11 @@ impl std::fmt::Debug for Credentials {
 pub struct ClientConfig {
     pub url: String,
     pub credentials: Credentials,
-    /// Minimum delay between JOINs. Twitch allows 20 joins per 10 seconds
-    /// for normal accounts, so the default is 500 ms.
-    pub join_interval: Duration,
+    /// At most `join_budget` JOINs are sent in any `join_cooldown` window,
+    /// like Chatterino's join `RatelimitBucket` (18 per 12.5 s; Twitch allows
+    /// 20 per 10 s).
+    pub join_budget: usize,
+    pub join_cooldown: Duration,
     /// How often we send our own PING to detect dead connections.
     pub ping_interval: Duration,
     /// How long to wait for a PONG before reconnecting.
@@ -61,7 +69,8 @@ impl Default for ClientConfig {
         Self {
             url: TWITCH_IRC_URL.to_owned(),
             credentials: Credentials::Anonymous,
-            join_interval: Duration::from_millis(500),
+            join_budget: 18,
+            join_cooldown: Duration::from_millis(12_500),
             ping_interval: Duration::from_secs(60),
             pong_timeout: Duration::from_secs(10),
             max_backoff: Duration::from_secs(60),
@@ -100,13 +109,24 @@ enum Command {
     Shutdown,
 }
 
+/// Which of the two connections a task runs. See the module docs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    /// Joins channels and receives everything. Its status is what
+    /// [`ClientEvent::Connected`] and friends report.
+    Read,
+    /// Sends messages. Only `USERSTATE` and `NOTICE` replies are passed on.
+    Write,
+}
+
 /// A handle to a running client. Cloning it gives another handle to the
-/// same connection. The connection closes when every handle is dropped or
+/// same connections. They close when every handle is dropped or
 /// [`TwitchClient::shutdown`] is called.
 #[derive(Debug, Clone)]
 pub struct TwitchClient {
-    commands: mpsc::UnboundedSender<Command>,
-    anonymous: bool,
+    read: mpsc::UnboundedSender<Command>,
+    /// `None` when anonymous: there is nothing to send.
+    write: Option<mpsc::UnboundedSender<Command>>,
 }
 
 impl TwitchClient {
@@ -114,27 +134,25 @@ impl TwitchClient {
     /// plus the receiver for its events.
     pub fn connect(config: ClientConfig) -> (Self, mpsc::UnboundedReceiver<ClientEvent>) {
         install_crypto_provider();
-        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
-        let anonymous = config.credentials == Credentials::Anonymous;
-        tokio::spawn(run(config, cmd_rx, event_tx));
-        (
-            Self {
-                commands: cmd_tx,
-                anonymous,
-            },
-            event_rx,
-        )
+        let write = (config.credentials != Credentials::Anonymous).then(|| {
+            let (tx, rx) = mpsc::unbounded_channel();
+            tokio::spawn(run(config.clone(), Role::Write, rx, event_tx.clone()));
+            tx
+        });
+        let (read, read_rx) = mpsc::unbounded_channel();
+        tokio::spawn(run(config, Role::Read, read_rx, event_tx));
+        (Self { read, write }, event_rx)
     }
 
     /// Joins a channel. Channels are remembered and re-joined on reconnect.
     pub fn join(&self, channel: &str) -> Result<(), ClientError> {
-        self.command(Command::Join(normalize_channel(channel)))
+        self.read_command(Command::Join(normalize_channel(channel)))
     }
 
     /// Leaves a channel.
     pub fn part(&self, channel: &str) -> Result<(), ClientError> {
-        self.command(Command::Part(normalize_channel(channel)))
+        self.read_command(Command::Part(normalize_channel(channel)))
     }
 
     /// Sends a chat message to a channel.
@@ -152,14 +170,22 @@ impl TwitchClient {
         self.send_privmsg(channel, text, Some(parent_message_id))
     }
 
-    /// Sends a raw IRC message. Use with care.
+    /// Sends a raw IRC message on the write connection. Use with care.
     pub fn send_raw(&self, msg: IrcMessage) -> Result<(), ClientError> {
-        self.command(Command::Send(msg))
+        self.write_command(Command::Send(msg))
     }
 
-    /// Closes the connection and stops the client task.
+    /// Whether the client has no account and can only read.
+    pub fn is_anonymous(&self) -> bool {
+        self.write.is_none()
+    }
+
+    /// Closes the connections and stops the client tasks.
     pub fn shutdown(&self) {
-        let _ = self.commands.send(Command::Shutdown);
+        let _ = self.read.send(Command::Shutdown);
+        if let Some(write) = &self.write {
+            let _ = write.send(Command::Shutdown);
+        }
     }
 
     fn send_privmsg(
@@ -168,9 +194,6 @@ impl TwitchClient {
         text: &str,
         reply_to: Option<&str>,
     ) -> Result<(), ClientError> {
-        if self.anonymous {
-            return Err(ClientError::NotLoggedIn);
-        }
         // IRC lines can't contain line breaks.
         let text = text.replace(['\r', '\n'], " ");
         let mut msg = IrcMessage::new(
@@ -180,11 +203,16 @@ impl TwitchClient {
         if let Some(parent) = reply_to {
             msg.tags.insert("reply-parent-msg-id", parent);
         }
-        self.command(Command::Send(msg))
+        self.write_command(Command::Send(msg))
     }
 
-    fn command(&self, cmd: Command) -> Result<(), ClientError> {
-        self.commands.send(cmd).map_err(|_| ClientError::Closed)
+    fn read_command(&self, cmd: Command) -> Result<(), ClientError> {
+        self.read.send(cmd).map_err(|_| ClientError::Closed)
+    }
+
+    fn write_command(&self, cmd: Command) -> Result<(), ClientError> {
+        let write = self.write.as_ref().ok_or(ClientError::NotLoggedIn)?;
+        write.send(cmd).map_err(|_| ClientError::Closed)
     }
 }
 
@@ -218,30 +246,37 @@ enum SessionEnd {
 /// State that survives reconnects.
 struct State {
     channels: BTreeSet<String>,
+    /// When recent JOINs were sent, for the join budget.
+    join_times: VecDeque<Instant>,
 }
 
 async fn run(
     config: ClientConfig,
+    role: Role,
     mut commands: mpsc::UnboundedReceiver<Command>,
     events: mpsc::UnboundedSender<ClientEvent>,
 ) {
     let mut state = State {
         channels: BTreeSet::new(),
+        join_times: VecDeque::new(),
     };
     let mut failures: u32 = 0;
     loop {
-        let (end, welcomed) = session(&config, &mut state, &mut commands, &events).await;
+        let (end, welcomed) = session(&config, role, &mut state, &mut commands, &events).await;
         if welcomed {
             failures = 0;
         }
         let reason = match end {
             SessionEnd::Shutdown => return,
             SessionEnd::AuthFailed(reason) => {
-                let _ = events.send(ClientEvent::AuthFailed { reason });
+                // Both connections use the same token; report it once.
+                if role == Role::Read {
+                    let _ = events.send(ClientEvent::AuthFailed { reason });
+                }
                 return;
             }
             SessionEnd::Reconnect => {
-                tracing::info!("server requested reconnect");
+                tracing::info!(?role, "server requested reconnect");
                 continue;
             }
             SessionEnd::Dropped(reason) => reason,
@@ -249,10 +284,12 @@ async fn run(
 
         let retry_in = backoff(failures, config.max_backoff);
         failures = failures.saturating_add(1);
-        tracing::warn!(%reason, ?retry_in, "disconnected");
-        if events
-            .send(ClientEvent::Disconnected { reason, retry_in })
-            .is_err()
+        tracing::warn!(?role, %reason, ?retry_in, "disconnected");
+        // The UI shows the read connection's status, like Chatterino.
+        if role == Role::Read
+            && events
+                .send(ClientEvent::Disconnected { reason, retry_in })
+                .is_err()
         {
             return;
         }
@@ -286,17 +323,19 @@ fn backoff(failures: u32, max: Duration) -> Duration {
 /// got as far as the welcome message.
 async fn session(
     config: &ClientConfig,
+    role: Role,
     state: &mut State,
     commands: &mut mpsc::UnboundedReceiver<Command>,
     events: &mpsc::UnboundedSender<ClientEvent>,
 ) -> (SessionEnd, bool) {
     let mut welcomed = false;
-    let end = session_inner(config, state, commands, events, &mut welcomed).await;
+    let end = session_inner(config, role, state, commands, events, &mut welcomed).await;
     (end, welcomed)
 }
 
 async fn session_inner(
     config: &ClientConfig,
+    role: Role,
     state: &mut State,
     commands: &mut mpsc::UnboundedReceiver<Command>,
     events: &mpsc::UnboundedSender<ClientEvent>,
@@ -316,13 +355,13 @@ async fn session_inner(
         ),
     };
 
-    let mut handshake = vec![IrcMessage::new(
-        "CAP",
-        [
-            "REQ",
-            "twitch.tv/tags twitch.tv/commands twitch.tv/membership",
-        ],
-    )];
+    // Same capabilities as TwitchIrcServer::initializeConnection: the write
+    // connection doesn't need JOIN/PART/NAMES.
+    let caps = match role {
+        Role::Read => "twitch.tv/tags twitch.tv/commands twitch.tv/membership",
+        Role::Write => "twitch.tv/tags twitch.tv/commands",
+    };
+    let mut handshake = vec![IrcMessage::new("CAP", ["REQ", caps])];
     if let Some(pass) = pass {
         handshake.push(IrcMessage::new("PASS", [pass]));
     }
@@ -334,8 +373,6 @@ async fn session_inner(
     }
 
     let mut pending_joins: VecDeque<String> = VecDeque::new();
-    let mut join_tick = interval(config.join_interval);
-    join_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut ping_tick = interval(config.ping_interval);
     ping_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     ping_tick.reset(); // don't ping immediately
@@ -344,6 +381,21 @@ async fn session_inner(
     loop {
         // Messages to write this iteration.
         let mut outgoing: Vec<IrcMessage> = Vec::new();
+
+        // A join spends budget that comes back `join_cooldown` later.
+        let now = Instant::now();
+        while state
+            .join_times
+            .front()
+            .is_some_and(|t| *t + config.join_cooldown <= now)
+        {
+            state.join_times.pop_front();
+        }
+        let next_join_at = if state.join_times.len() < config.join_budget.max(1) {
+            now
+        } else {
+            state.join_times[0] + config.join_cooldown
+        };
 
         tokio::select! {
             frame = stream.next() => {
@@ -376,6 +428,10 @@ async fn session_inner(
                         }
                         "001" => {
                             *welcomed = true;
+                            if role == Role::Write {
+                                tracing::debug!("write connection ready");
+                                continue;
+                            }
                             pending_joins = state.channels.iter().cloned().collect();
                             if events.send(ClientEvent::Connected { login: login.clone() }).is_err() {
                                 return SessionEnd::Shutdown;
@@ -390,6 +446,13 @@ async fn session_inner(
                     let event = TwitchEvent::from_irc(msg);
                     if event == TwitchEvent::Reconnect {
                         return SessionEnd::Reconnect;
+                    }
+                    // TwitchIrcServer::writeConnectionMessageReceived only
+                    // handles replies to what we sent.
+                    if role == Role::Write
+                        && !matches!(event, TwitchEvent::UserState { .. } | TwitchEvent::Notice { .. })
+                    {
+                        continue;
                     }
                     if events.send(ClientEvent::Event(event)).is_err() {
                         return SessionEnd::Shutdown;
@@ -422,8 +485,9 @@ async fn session_inner(
                     }
                 }
             },
-            _ = join_tick.tick(), if !pending_joins.is_empty() => {
+            () = sleep_until(next_join_at), if !pending_joins.is_empty() => {
                 if let Some(channel) = pending_joins.pop_front() {
+                    state.join_times.push_back(Instant::now());
                     outgoing.push(IrcMessage::new("JOIN", [format!("#{channel}")]));
                 }
             }

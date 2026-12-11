@@ -34,6 +34,8 @@ pub struct Message {
     /// Greyed out after a timeout, ban or deletion.
     pub disabled: bool,
     pub deleted: bool,
+    /// The "disconnected" line, replaced by "reconnected" on reconnect.
+    pub disconnected_marker: bool,
 }
 
 impl Message {
@@ -60,6 +62,7 @@ impl Message {
             highlighted: false,
             disabled: false,
             deleted: false,
+            disconnected_marker: false,
         }
     }
 
@@ -79,6 +82,7 @@ impl Message {
             highlighted: false,
             disabled: false,
             deleted: false,
+            disconnected_marker: false,
         }
     }
 }

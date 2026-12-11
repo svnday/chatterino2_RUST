@@ -8,12 +8,17 @@
 //! ```
 //!
 //! It answers the login, and for every channel joined it plays a short loop
-//! of sample messages, subs, timeouts and deletions.
+//! of sample messages, subs, timeouts and deletions. Like Twitch, a message
+//! sent on one connection is delivered to every connection in that channel,
+//! including the sender's other (read) connection, and the sender gets a
+//! `USERSTATE` back.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpListener;
+use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::Message;
 
 const USERS: [(&str, &str, &str); 6] = [
@@ -42,8 +47,12 @@ async fn main() {
         .await
         .expect("port 6680 in use");
     println!("fake Twitch chat on ws://127.0.0.1:6680");
+    // (channel, line) for every chat message anyone sends.
+    let (chat_tx, _) = broadcast::channel::<(String, String)>(256);
     loop {
         let (tcp, _) = listener.accept().await.unwrap();
+        let chat_tx = chat_tx.clone();
+        let mut chat_rx = chat_tx.subscribe();
         tokio::spawn(async move {
             let Ok(ws) = tokio_tungstenite::accept_async(tcp).await else {
                 return;
@@ -57,16 +66,47 @@ async fn main() {
                     }
                 }
             });
-            while let Some(Ok(Message::Text(text))) = rx.next().await {
+            let mut nick = String::new();
+            let mut joined = HashSet::new();
+            loop {
+                let text = tokio::select! {
+                    frame = rx.next() => match frame {
+                        Some(Ok(Message::Text(text))) => text,
+                        _ => break,
+                    },
+                    chat = chat_rx.recv() => {
+                        if let Ok((channel, line)) = chat
+                            && joined.contains(&channel)
+                        {
+                            let _ = out_tx.send(line);
+                        }
+                        continue;
+                    }
+                };
                 for line in text.lines() {
-                    if line.starts_with("NICK ") {
-                        let nick = line.trim_start_matches("NICK ");
+                    if let Some(n) = line.strip_prefix("NICK ") {
+                        nick = n.to_owned();
                         let _ = out_tx.send(format!(":tmi.twitch.tv 001 {nick} :Welcome, GLHF!"));
                     } else if let Some(pong) = line.strip_prefix("PING ") {
                         let _ = out_tx.send(format!("PONG {pong}"));
-                    } else if line.contains("PRIVMSG") {
+                    } else if let Some(rest) = line.split_once("PRIVMSG #").map(|(_, r)| r) {
                         println!("received: {line}");
+                        let (channel, text) = rest.split_once(' ').unwrap_or((rest, ""));
+                        let text = text.strip_prefix(':').unwrap_or(text);
+                        let badges = if channel == nick { "broadcaster/1" } else { "" };
+                        let _ = out_tx.send(format!(
+                            "@badges={badges};mod=0 :tmi.twitch.tv USERSTATE #{channel}"
+                        ));
+                        let _ = chat_tx.send((
+                            channel.to_owned(),
+                            format!(
+                                "@badges={badges};color=#9ACD32;display-name={nick};id=own{};tmi-sent-ts={} :{nick}!{nick}@{nick}.tmi.twitch.tv PRIVMSG #{channel} :{text}",
+                                fastrand::u32(..),
+                                now_ms()
+                            ),
+                        ));
                     } else if let Some(channel) = line.strip_prefix("JOIN #") {
+                        joined.insert(channel.to_owned());
                         tokio::spawn(play(channel.to_owned(), out_tx.clone()));
                     }
                 }
@@ -102,14 +142,18 @@ async fn play(channel: String, out: tokio::sync::mpsc::UnboundedSender<String>) 
             )),
             _ => send(format!(
                 "@id=m{i};display-name={name};color={color};badges={badges};emotes={emotes};tmi-sent-ts={} :{login}!{login}@{login}.tmi.twitch.tv PRIVMSG #{channel} :{text}",
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_millis()
+                now_ms()
             )),
         };
         if !ok {
             return;
         }
     }
+}
+
+fn now_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
 }
