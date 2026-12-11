@@ -21,6 +21,7 @@ fastrand = "2"
 # Emote and badge images: PNG and JPEG, plus animated GIF and WebP.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 keyring = "4"
+regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "http2"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 # Pin rustls to the `ring` crypto provider; tokio-tungstenite enables none.

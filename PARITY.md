@@ -132,7 +132,7 @@ These were built before this inventory and don't match the C++ app yet.
 
 | Feature                                                                                                                    | C++ source                                                            | Status | Phase |
 | -------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- | ------ | ----- |
-| Input box: multiline, message length counter, send button, history (up/down, search history), reply mode (`Replying to @`) | `widgets/splits/SplitInput.cpp` (2k lines), `ResizingTextEdit.cpp`    | 🟡     | 2–4   |
+| Input box: multiline ✅, Enter / Ctrl+Enter (keep text) ✅, history up/down ✅; message length counter, send button, search history, reply mode (`Replying to @`) ⬜ | `widgets/splits/SplitInput.cpp` (2k lines), `ResizingTextEdit.cpp`    | 🟡     | 2–4   |
 | Tab completion: users, emotes, commands; classic vs smart emote strategy; completion popup                                 | `controllers/completion/*`, `widgets/splits/InputCompletionPopup.cpp` | ⬜     | 4     |
 | Input highlighting and spell checking (Hunspell dictionaries)                                                              | `widgets/splits/InputHighlighter.cpp`, `controllers/spellcheck/*`     | ⬜     | 6     |
 | Image upload (custom uploader, ask on upload)                                                                              | `singletons/ImageUploader.cpp`, `util/ImageUploader.cpp`              | ⬜     | 6     |
@@ -140,14 +140,18 @@ These were built before this inventory and don't match the C++ app yet.
 ## Commands
 
 Built-in commands, ported from `controllers/commands/CommandController.cpp`
-and `controllers/commands/builtin/**`: ⬜ all, phase 5 unless noted.
+and `controllers/commands/builtin/**`: ⬜ unless noted. The dispatcher
+(`CommandController::execCommand`, multi-word custom triggers,
+`commandTriggerLen`, `isUnknownCommand`) is ✅ in
+`chatterino-core/src/commands.rs`; built-ins register in
+`chatterino-app/src/app/commands/mod.rs`, one file per C++ group.
 
 - **Chat/mod:** `/ban` `/banid` `/timeout` `/untimeout` `/unban` `/warn` `/delete` `/clear` `/mod` `/unmod` `/vip` `/unvip` `/mods` `/vips` `/monitor` `/unmonitor` `/restrict` `/unrestrict` `/shield` `/shieldoff` `/lowtrust`
 - **Room settings:** `/slow` `/slowoff` `/followers` `/followersoff` `/subscribers` `/subscribersoff` `/emoteonly` `/emoteonlyoff` `/uniquechat` `/uniquechatoff` (`/r9kbeta` aliases)
 - **Channel:** `/announce` (+ blue/green/orange/purple) `/raid` `/unraid` `/shoutout` `/commercial` `/marker` `/clip` `/settitle` `/setgame` `/poll` `/endpoll` `/cancelpoll` `/prediction` `/lockprediction` `/completeprediction` `/cancelprediction` `/pin` `/unpin`
 - **User:** `/w` `/reply` `/block` `/unblock` `/ignore` `/unignore` `/follow` `/unfollow` `/user` `/usercard` `/color` `/chatters` `/uptime` `/requests`
-- **Chatterino:** `/popout` `/popup` `/streamlink` `/openurl` `/copy` `/clearmessages` `/raw` `/fakemsg` `/c2-set-logging-rules` `/c2-theme-autoreload`, debug commands (`/debug-*`)
-- **Custom commands** with `{1}`, `{1+}`, `{channel.name}`, `{user.name}`, … variables: `controllers/commands/Command.cpp`, `settingspages/CommandPage.cpp` (phase 6)
+- **Chatterino:** ✅ `/popout` `/openurl` (private mode waits for `IncognitoBrowser.cpp`) `/copy` `/clearmessages` `/raw` `/fakemsg` (debug builds) `/requests` `/lowtrust` `/follow` `/unfollow`; ⬜ `/popup` `/streamlink` `/c2-set-logging-rules` `/c2-theme-autoreload`, debug commands (`/debug-*`)
+- **Custom commands** ✅ with `{1}`, `{1+}`, `{name;alt}`, `{channel.name}`, `{my.name}`, `{msg.id}`, … variables, loaded from `Settings/commands.json` (C++ format): `controllers/commands/Command.cpp`; ⬜ `{stream.game}`/`{stream.title}` (need live status), `settingspages/CommandPage.cpp`
 
 ## Highlights, ignores, filters
 
