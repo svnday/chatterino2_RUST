@@ -4,8 +4,12 @@
 //! can draw. It does no networking and no drawing, so it is easy to test.
 
 pub mod color;
+pub mod commands;
+pub mod completion;
+pub mod emote_popup;
 pub mod highlights;
 pub mod ignores;
+pub mod input_history;
 pub mod layout;
 pub mod links;
 pub mod live;
@@ -150,6 +154,8 @@ pub struct Channel {
     pub emotes: EmoteSets,
     /// Global emotes, shared by every channel.
     pub global_emotes: EmoteSets,
+    /// Recent chatters, for user completion (`ChannelChatters`).
+    pub chatters: completion::ChatterSet,
     /// Live status and display name, from Helix.
     pub live: live::LiveState,
     /// Recent-messages history bookkeeping.
@@ -183,6 +189,7 @@ impl Channel {
             last_sent_message: String::new(),
             emotes: EmoteSets::default(),
             global_emotes: EmoteSets::default(),
+            chatters: completion::ChatterSet::default(),
             live: live::LiveState::default(),
             history: recent_messages::HistoryState::default(),
             next_seq: FIRST_SEQ,
@@ -260,6 +267,8 @@ impl Channel {
                 let mut msg = Message::from_chat(m, &self.emotes, &self.global_emotes);
                 highlighter.apply(&mut msg, &m.text, chat_traits(m), alerts);
                 self.push(msg);
+                // IrcMessageHandler: chan->addRecentChatter(msg->displayName)
+                self.chatters.add_recent_chatter(&m.display_name);
             }
             TwitchEvent::UserNotice(n) if n.channel == self.name => {
                 // parseUserNoticeMessageInto: the text and sender are

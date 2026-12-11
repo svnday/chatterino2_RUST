@@ -1,8 +1,11 @@
+mod commands;
+
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Instant;
 
+use chatterino_core::commands::Execution;
 use chatterino_core::layout::{
     Direction, Ids, Rect, ResizeHandle, Split, SplitId, SplitTree, Tab, Window, WindowLayout,
 };
@@ -23,9 +26,11 @@ use crate::emotes::EmoteLoader;
 use crate::images::ImageStore;
 use crate::settings_dialog::view::PageContext;
 use crate::settings_dialog::{Preference, SettingsDialog};
+use crate::split_input::{CompletionInput, InputAction, SplitInput};
 use crate::twitch_services::TwitchServices;
 use chatterino_core::split_header::{self, HeaderSettings};
 use chatterino_settings::{Settings, keys};
+use commands::{CommandContext, Commands};
 
 const TABS_KEY: &str = "tabs";
 /// Highlight settings, in Chatterino's JSON format
@@ -118,7 +123,12 @@ pub struct ChatterinoApp {
     layout_path: Option<PathBuf>,
     saved_layout: String,
     /// Each split's input box.
-    inputs: HashMap<SplitId, String>,
+    inputs: HashMap<SplitId, SplitInput>,
+    commands: Commands,
+    /// `/emotes/favouriteEmotes`, written back to the settings store on save.
+    favourite_emotes: Vec<String>,
+    /// Commands offered by tab completion (`CommandSource`).
+    command_items: Vec<chatterino_core::completion::CommandItem>,
     /// The split that was clicked or typed in last (`selected split`).
     focused: Option<SplitId>,
     channel_dialog: Option<ChannelDialog>,
@@ -236,6 +246,9 @@ impl ChatterinoApp {
             layout_path,
             saved_layout: String::new(),
             inputs: HashMap::new(),
+            commands: commands::load(),
+            command_items: Vec::new(),
+            favourite_emotes: settings.get(&keys::FAVOURITE_EMOTES),
             focused: None,
             channel_dialog: None,
             dragging: None,
@@ -244,6 +257,7 @@ impl ChatterinoApp {
             helix,
             services,
         };
+        app.command_items = commands::completion_items(&app.commands);
         app.sync_channels();
         app
     }
@@ -691,11 +705,33 @@ impl ChatterinoApp {
         }
     }
 
+    /// Ported from `SplitInput::handleSendMessage`: runs commands, sends
+    /// the result and records the typed text in the split's input history.
+    fn handle_send_message(&mut self, split: SplitId, channel_name: &str, keep_input: bool) {
+        let message = self.inputs.entry(split).or_default().message();
+        let env = self.command_env(channel_name);
+        let send = match self.commands.exec_command(&message, &env, false) {
+            Execution::Send(text) => text,
+            Execution::Builtin { command, words } => command(
+                self,
+                &CommandContext {
+                    words,
+                    channel: channel_name.to_owned(),
+                    split,
+                },
+            ),
+        };
+        self.send_message(channel_name, &send);
+        self.inputs
+            .entry(split)
+            .or_default()
+            .post_message_send(&message, keep_input);
+    }
+
     /// Ported from `TwitchChannel::sendMessage` and
     /// `TwitchIrcServer::onMessageSendRequested`. Our message shows up when
     /// Twitch delivers it on the read connection, with our real badges.
-    fn send_input(&mut self, split: SplitId, channel_name: &str) {
-        let input = self.inputs.entry(split).or_default();
+    fn send_message(&mut self, channel_name: &str, message: &str) {
         let Some(channel) = self.state.channel_mut(channel_name) else {
             return;
         };
@@ -704,7 +740,7 @@ impl ChatterinoApp {
             return;
         }
         let Some(login) = self.account.as_ref().map(|a| &a.login) else {
-            if !input.trim().is_empty() {
+            if !message.is_empty() {
                 channel.push(Message::system(
                     "You need to log in to send messages. Use \"Log in\" at the top right.",
                 ));
@@ -713,7 +749,7 @@ impl ChatterinoApp {
         };
         let high_rate_limit = channel.has_high_rate_limit(login);
         let text = prepare_message(
-            input,
+            message,
             &channel.last_sent_message,
             high_rate_limit,
             self.settings.get(&keys::ALLOW_DUPLICATE_MESSAGES),
@@ -730,10 +766,7 @@ impl ChatterinoApp {
             Err(SendRefused::Quiet) => return,
         }
         match self.client.send_message(&channel.name, &text) {
-            Ok(()) => {
-                channel.last_sent_message = text;
-                input.clear();
-            }
+            Ok(()) => channel.last_sent_message = text,
             Err(err) => channel.push(Message::system(&format!("Could not send: {err}"))),
         }
     }
@@ -746,7 +779,7 @@ impl ChatterinoApp {
             ChatAction::Mention(user) => {
                 // formatUserMention with mentionUsersWithComma (on by
                 // default): a comma when the mention is the first word.
-                let input = self.inputs.entry(split).or_default();
+                let input = &mut self.inputs.entry(split).or_default().text;
                 let first_word = input.trim().is_empty();
                 if !input.is_empty() && !input.ends_with(' ') {
                     input.push(' ');
@@ -759,7 +792,7 @@ impl ChatterinoApp {
                 input.push(' ');
             }
             ChatAction::Whisper(user) => {
-                let input = self.inputs.entry(split).or_default();
+                let input = &mut self.inputs.entry(split).or_default().text;
                 input.push_str(&format!("/w {user} "));
             }
             // Split::openSplitRequested: SplitContainer::appendNewSplit.
@@ -1072,18 +1105,21 @@ impl ChatterinoApp {
                 .max_rect(input_rect)
                 .id_salt(("split-input", id)),
         );
-        let text = self.inputs.entry(id).or_default();
-        let field = input_ui.add(
-            egui::TextEdit::singleline(text)
-                .hint_text(hint)
-                .desired_width(f32::INFINITY),
-        );
-        if field.has_focus() || field.gained_focus() {
+        let input_id = input_ui.make_persistent_id(("split-input-text", id));
+        let input = self.inputs.entry(id).or_default();
+        let completion = self.state.channel(&name).map(|channel| CompletionInput {
+            channel,
+            commands: &self.command_items,
+            settings: completion_settings(&self.settings),
+            images: &mut self.images,
+            favourites: &mut self.favourite_emotes,
+        });
+        let send = input.show(&mut input_ui, input_id, &hint, completion);
+        if input_ui.ctx().memory(|m| m.has_focus(input_id)) {
             self.focused = Some(id);
         }
-        if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-            self.send_input(id, &name);
-            field.request_focus();
+        if let Some(InputAction::Send { keep_input }) = send {
+            self.handle_send_message(id, &name, keep_input);
         }
 
         // Messages.
@@ -1209,6 +1245,8 @@ impl eframe::App for ChatterinoApp {
         eframe::set_value(storage, TABS_KEY, &saved);
         eframe::set_value(storage, HIGHLIGHTS_KEY, self.state.highlight_settings());
         eframe::set_value(storage, IGNORE_PHRASES_KEY, &self.state.ignores().phrases);
+        self.settings
+            .set(&keys::FAVOURITE_EMOTES, self.favourite_emotes.clone());
         self.save_layout();
         self.settings.save();
     }
@@ -1393,6 +1431,20 @@ fn format_duration_exact(secs: u64) -> String {
         return format!("{hours}h");
     }
     format!("{}d", hours / 24)
+}
+
+/// The autocompletion settings (`/behaviour/autocompletion/...`).
+fn completion_settings(settings: &Settings) -> chatterino_core::completion::CompletionSettings {
+    chatterino_core::completion::CompletionSettings {
+        prefix_only_emote_completion: settings.get(&keys::PREFIX_ONLY_EMOTE_COMPLETION),
+        user_completion_only_with_at: settings.get(&keys::USER_COMPLETION_ONLY_WITH_AT),
+        emote_completion_with_colon: settings.get(&keys::EMOTE_COMPLETION_WITH_COLON),
+        show_username_completion_menu: settings.get(&keys::SHOW_USERNAME_COMPLETION_MENU),
+        always_include_broadcaster: settings
+            .get(&keys::ALWAYS_INCLUDE_BROADCASTER_IN_USER_COMPLETIONS),
+        use_smart_emote_completion: settings.get(&keys::USE_SMART_EMOTE_COMPLETION),
+        mention_users_with_comma: settings.get(&keys::MENTION_USERS_WITH_COMMA),
+    }
 }
 
 /// The image cache under the app-data folder, reading the C++

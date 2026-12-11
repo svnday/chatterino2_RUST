@@ -12,6 +12,7 @@ chatterino-helix.workspace = true
 chatterino-providers.workspace = true
 chatterino-twitch.workspace = true
 chrono.workspace = true
+regex.workspace = true
 fancy-regex.workspace = true
 fastrand.workspace = true
 serde.workspace = true
