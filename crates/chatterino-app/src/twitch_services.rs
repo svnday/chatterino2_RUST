@@ -402,7 +402,15 @@ impl TwitchServices {
             }
         };
         let parsed = recent_messages::parse(&body).unwrap_or_default();
-        let messages = channel.build_recent_messages(&parsed.messages);
+        let Some(messages) = state.build_recent_messages(name, &parsed.messages) else {
+            return;
+        };
+        if !reconnect {
+            state.add_history_mentions(&messages);
+        }
+        let Some(channel) = state.channel_mut(name) else {
+            return;
+        };
         if parsed.error_code.as_deref() == Some("channel_not_joined") && !messages.is_empty() {
             channel.push(chatterino_core::Message::system(
                 "Message history service recovering, there may be gaps in the message history.",

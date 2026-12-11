@@ -36,6 +36,9 @@ const TIMESTAMP_COLOR: Color32 = Color32::from_gray(120);
 const TEXT_COLOR: Color32 = Color32::from_gray(225);
 const SYSTEM_COLOR: Color32 = Color32::from_gray(150);
 const DISABLED_COLOR: Color32 = Color32::from_gray(95);
+/// The dark theme's `messages.disabled` (`#99191919`), drawn over faded
+/// history.
+const HISTORY_FADE_COLOR: Color32 = Color32::from_rgba_unmultiplied_const(0x19, 0x19, 0x19, 0x99);
 /// `messages.textColors.link` in the Dark theme.
 const LINK_COLOR: Color32 = Color32::from_rgb(0x42, 0x86, 0xF4);
 /// Stale layouts redone per frame outside the visible area.
@@ -158,6 +161,8 @@ pub struct ChatView {
     /// Per split, the first message seq still shown after `/clearmessages`.
     cleared_before: HashMap<u64, u64>,
     menu: Option<MenuTarget>,
+    /// `fadeMessageHistory`: draw history from recent-messages faded.
+    pub fade_history: bool,
 }
 
 impl ChatView {
@@ -266,6 +271,7 @@ impl ChatView {
                 // The message and element under the pointer.
                 let mut hovered: Option<(u64, Option<&Item>)> = None;
 
+                let fade_history = self.fade_history;
                 for (msg, msg_top) in messages.zip(tops) {
                     let layout = &cache[&msg.seq];
                     if msg_top + layout.height < viewport.min.y || msg_top > viewport.max.y {
@@ -325,6 +331,15 @@ impl ChatView {
                                 }
                             }
                         }
+                    }
+                    // MessageLayout::paint: history is covered with the
+                    // theme's `messages.disabled` color.
+                    if msg.history && fade_history {
+                        painter.rect_filled(
+                            Rect::from_min_size(origin, vec2(width, layout.height)),
+                            0.0,
+                            HISTORY_FADE_COLOR,
+                        );
                     }
                 }
                 if animated {
@@ -773,7 +788,7 @@ impl LayoutCtx<'_> {
             line: Vec::new(),
             items: Vec::new(),
         };
-        let dim = msg.disabled || msg.history;
+        let dim = msg.disabled;
         let text_color = if dim { DISABLED_COLOR } else { TEXT_COLOR };
 
         // MessageBuilder::appendChannelName, shown in /mentions.
