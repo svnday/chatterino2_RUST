@@ -12,11 +12,14 @@ repository = "https://github.com/svnday/chatterino2_RUST"
 [workspace.dependencies]
 chatterino-core = { path = "crates/chatterino-core" }
 chatterino-irc = { path = "crates/chatterino-irc" }
+chatterino-providers = { path = "crates/chatterino-providers" }
 chatterino-twitch = { path = "crates/chatterino-twitch" }
 arboard = { version = "3", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 eframe = { version = "0.38", features = ["persistence"] }
 fastrand = "2"
+# Emote and badge images: PNG and JPEG, plus animated GIF and WebP.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 keyring = "4"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "http2"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
@@ -25,7 +28,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 tracing = "0.1"
 webbrowser = "1"
@@ -36,3 +39,9 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# Image decoding is ~20x slower unoptimized, which makes animated emotes
+# crawl in debug builds. Optimize dependencies even there; our own crates
+# stay quick to rebuild.
+[profile.dev.package."*"]
+opt-level = 3

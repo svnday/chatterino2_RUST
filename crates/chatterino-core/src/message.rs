@@ -2,6 +2,7 @@ use chatterino_twitch::{Badge, ChatMessage, EmoteRange};
 use chrono::{DateTime, Local, TimeZone, Utc};
 
 use crate::color;
+use crate::words::{self, EmoteSets, Word};
 
 /// An RGB color the UI can draw directly.
 pub type Rgb = [u8; 3];
@@ -27,6 +28,14 @@ pub struct Message {
     pub badges: Vec<Badge>,
     pub emotes: Vec<EmoteRange>,
     pub text: String,
+    /// `text` split into words and emotes.
+    pub words: Vec<Word>,
+    /// Badge info (e.g. `subscriber/14`, months subscribed) for tooltips.
+    pub badge_info: Vec<Badge>,
+    /// The sender's user ID.
+    pub user_id: Option<String>,
+    /// Position in its channel; set when the message is added.
+    pub seq: u64,
     pub is_action: bool,
     pub reply_to: Option<String>,
     /// Shown with a highlight background (subs, resubs, announcements).
@@ -39,7 +48,11 @@ pub struct Message {
 }
 
 impl Message {
-    pub fn from_chat(m: &ChatMessage) -> Self {
+    pub fn from_chat(
+        m: &ChatMessage,
+        channel_emotes: &EmoteSets,
+        global_emotes: &EmoteSets,
+    ) -> Self {
         let time = m
             .timestamp_ms
             .and_then(|ms| Utc.timestamp_millis_opt(ms).single())
@@ -56,7 +69,11 @@ impl Message {
             ),
             badges: m.badges.clone(),
             emotes: m.emotes.clone(),
+            words: words::split(&m.text, &m.emotes, channel_emotes, global_emotes),
             text: m.text.clone(),
+            badge_info: m.badge_info.clone(),
+            user_id: m.sender_id.clone(),
+            seq: 0,
             is_action: m.is_action,
             reply_to: m.reply_parent.as_ref().map(|p| p.display_name.clone()),
             highlighted: false,
@@ -76,7 +93,15 @@ impl Message {
             name_color: [180, 180, 180],
             badges: Vec::new(),
             emotes: Vec::new(),
+            words: text
+                .split(' ')
+                .filter(|w| !w.is_empty())
+                .map(|w| Word::Text(w.to_owned()))
+                .collect(),
             text: text.to_owned(),
+            badge_info: Vec::new(),
+            user_id: None,
+            seq: 0,
             is_action: false,
             reply_to: None,
             highlighted: false,

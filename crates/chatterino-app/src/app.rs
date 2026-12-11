@@ -3,12 +3,17 @@ use std::time::Instant;
 
 use chatterino_core::send::{SendLimiter, SendRefused, prepare_message};
 use chatterino_core::{ChatState, Message};
-use chatterino_twitch::{ClientConfig, ClientEvent, Credentials, RoomState, TwitchClient};
+use chatterino_providers::twitch::HelixAuth;
+use chatterino_twitch::{
+    ClientConfig, ClientEvent, Credentials, RoomState, TwitchClient, TwitchEvent,
+};
 use eframe::egui;
 use tokio::runtime::Handle;
 
 use crate::accounts::{self, Account};
-use crate::chat_view;
+use crate::chat_view::ChatView;
+use crate::emotes::EmoteLoader;
+use crate::images::ImageStore;
 
 const TABS_KEY: &str = "tabs";
 /// Chatterino's `/behaviour/allowDuplicateMessages` setting, default on.
@@ -61,6 +66,9 @@ pub struct ChatterinoApp {
     input: String,
     login: LoginDialog,
     limiter: SendLimiter,
+    images: ImageStore,
+    emotes: EmoteLoader,
+    chat_view: ChatView,
 }
 
 impl ChatterinoApp {
@@ -79,6 +87,11 @@ impl ChatterinoApp {
             accounts::from_env().or_else(|| saved.account.as_deref().and_then(accounts::load));
 
         let (client, events) = start_client(&runtime, &cc.egui_ctx, account.as_ref());
+        let http = chatterino_providers::http_client();
+        let images = ImageStore::new(runtime.clone(), http.clone(), cc.egui_ctx.clone());
+        let mut emotes = EmoteLoader::new(runtime.clone(), http, cc.egui_ctx.clone());
+        emotes.set_auth(account.as_ref().and_then(helix_auth));
+        emotes.load_globals();
         let mut app = Self {
             runtime,
             ctx: cc.egui_ctx.clone(),
@@ -94,6 +107,9 @@ impl ChatterinoApp {
             input: String::new(),
             login: LoginDialog::default(),
             limiter: SendLimiter::default(),
+            images,
+            emotes,
+            chat_view: ChatView::default(),
         };
         for channel in &saved.channels {
             app.open_channel(channel);
@@ -113,6 +129,7 @@ impl ChatterinoApp {
         let (client, events) = start_client(&self.runtime, &self.ctx, account.as_ref());
         self.client = client;
         self.events = events;
+        self.emotes.set_auth(account.as_ref().and_then(helix_auth));
         self.account = account;
         self.state.connected = false;
         self.state.status = "Connecting...".to_owned();
@@ -478,14 +495,28 @@ impl eframe::App for ChatterinoApp {
                 self.login.error =
                     Some("Your saved login no longer works. Please log in again.".to_owned());
             }
+            // TwitchChannel::roomIdChanged: load the channel's emotes.
+            if let ClientEvent::Event(TwitchEvent::RoomState(room)) = &event
+                && let Some(room_id) = &room.room_id
+            {
+                self.emotes.load_channel(&room.channel, room_id);
+            }
             self.state.apply(&event);
         }
+        self.images.poll();
+        self.emotes.poll(&mut self.state);
         self.login_window();
 
         egui::Panel::top("tabs").show(ui, |ui| self.tab_bar(ui));
         egui::Panel::bottom("input").show(ui, |ui| self.input_bar(ui));
         egui::CentralPanel::default().show(ui, |ui| match self.state.channels.get(self.selected) {
-            Some(channel) => chat_view::show(ui, channel),
+            Some(channel) => self.chat_view.show(
+                ui,
+                channel,
+                &mut self.images,
+                &self.emotes.badges,
+                self.emotes.badge_generation,
+            ),
             None => {
                 ui.centered_and_justified(|ui| {
                     ui.label("Type a channel name in \"+ add channel\" and press Enter.");
@@ -502,6 +533,14 @@ impl eframe::App for ChatterinoApp {
         };
         eframe::set_value(storage, TABS_KEY, &saved);
     }
+}
+
+/// Helix calls need the client ID the token was made for.
+fn helix_auth(account: &Account) -> Option<HelixAuth> {
+    (!account.client_id.is_empty()).then(|| HelixAuth {
+        client_id: account.client_id.clone(),
+        token: account.token.clone(),
+    })
 }
 
 /// Connects a new client and forwards its events to the UI thread.

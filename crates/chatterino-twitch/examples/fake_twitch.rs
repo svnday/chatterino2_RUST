@@ -4,8 +4,13 @@
 //! ```sh
 //! cargo run -p chatterino-twitch --example fake_twitch
 //! # then, in another terminal:
-//! CHATTERINO_IRC_URL=ws://127.0.0.1:6680 cargo run -p chatterino-app -- demo
+//! CHATTERINO_IRC_URL=ws://127.0.0.1:6680 CHATTERINO_MIRROR=http://127.0.0.1:6681 \
+//!     cargo run -p chatterino-app -- demo
 //! ```
+//!
+//! With `CHATTERINO_MIRROR`, the app asks this server instead of the
+//! BetterTTV, FFZ, 7TV and Twitch CDNs. It answers with a few made-up
+//! emotes and draws their images (solid colors, some animated) on the fly.
 //!
 //! It answers the login, and for every channel joined it plays a short loop
 //! of sample messages, subs, timeouts and deletions. Like Twitch, a message
@@ -30,19 +35,22 @@ const USERS: [(&str, &str, &str); 6] = [
     ("Chatter", "#DAA520", ""),
 ];
 
-const LINES: [&str; 8] = [
+const LINES: [&str; 10] = [
     "hello chat",
     "this is the Rust rebuild of Chatterino",
     "\u{1}ACTION waves\u{1}",
     "long message to check wrapping: Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.",
     "Kappa Keepo",
     "unicode works too: 日本語 👋 émotes",
-    "gg",
-    "what game is this?",
+    "OkayChamp catJAM RainTime gg",
+    "what game is this? wideSpeedLaugh3 ZreknarF OhMyDog",
+    "Kappa123 is not an emote but Kappa is",
+    "catJAM catJAM catJAM catJAM catJAM catJAM catJAM catJAM catJAM catJAM catJAM",
 ];
 
 #[tokio::main]
 async fn main() {
+    tokio::spawn(mirror::serve());
     let listener = TcpListener::bind("127.0.0.1:6680")
         .await
         .expect("port 6680 in use");
@@ -125,10 +133,10 @@ async fn play(channel: String, out: tokio::sync::mpsc::UnboundedSender<String>) 
         let (name, color, badges) = USERS[i % USERS.len()];
         let login = name.to_lowercase();
         let text = LINES[i % LINES.len()];
-        let emotes = if text.starts_with("Kappa") {
-            "25:0-4/1902:6-10"
-        } else {
-            ""
+        let emotes = match text {
+            "Kappa Keepo" => "25:0-4/1902:6-10",
+            "Kappa123 is not an emote but Kappa is" => "25:0-4,29-33",
+            _ => "",
         };
         let ok = match i % 13 {
             5 => send(format!(
@@ -141,7 +149,7 @@ async fn play(channel: String, out: tokio::sync::mpsc::UnboundedSender<String>) 
                 "@msg-id=slow_on :tmi.twitch.tv NOTICE #{channel} :This room is now in slow mode."
             )),
             _ => send(format!(
-                "@id=m{i};display-name={name};color={color};badges={badges};emotes={emotes};tmi-sent-ts={} :{login}!{login}@{login}.tmi.twitch.tv PRIVMSG #{channel} :{text}",
+                "@id=m{i};display-name={name};color={color};badges={badges};badge-info=subscriber/14;emotes={emotes};tmi-sent-ts={} :{login}!{login}@{login}.tmi.twitch.tv PRIVMSG #{channel} :{text}",
                 now_ms()
             )),
         };
@@ -156,4 +164,153 @@ fn now_ms() -> u128 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis()
+}
+
+/// A stand-in for the emote APIs and CDNs (see the module docs).
+mod mirror {
+    use std::io::Cursor;
+
+    use image::codecs::gif::{GifEncoder, Repeat};
+    use image::{Delay, Frame, ImageFormat, Rgba, RgbaImage};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    const FILES: &str = r#"[{"name":"1x.webp","width":$1,"height":28,"format":"WEBP"},{"name":"2x.webp","width":$2,"height":56,"format":"WEBP"},{"name":"4x.webp","width":$4,"height":112,"format":"WEBP"}]"#;
+
+    fn seventv(id: &str, name: &str, flags: u32, width: u32) -> String {
+        let files = FILES
+            .replace("$1", &width.to_string())
+            .replace("$2", &(width * 2).to_string())
+            .replace("$4", &(width * 4).to_string());
+        format!(
+            r#"{{"id":"{id}","name":"{name}","flags":{flags},"data":{{"name":"{name}","flags":0,"listed":true,"owner":{{"display_name":"fake"}},"host":{{"url":"//cdn.7tv.app/emote/{id}","files":{files}}}}}}}"#
+        )
+    }
+
+    /// The body and content type for a mirrored URL path.
+    fn respond(path: &str) -> Option<(Vec<u8>, &'static str)> {
+        let json = |s: String| Some((s.into_bytes(), "application/json"));
+        match path {
+            "/api.betterttv.net/3/cached/emotes/global" => {
+                json(r#"[{"id":"b1","code":"OhMyDog"}]"#.into())
+            }
+            "/api.betterttv.net/3/cached/users/twitch/1" => json(
+                r#"{"channelEmotes":[],"sharedEmotes":[{"id":"catjam","code":"catJAM","user":{"displayName":"Someone"}}]}"#.into(),
+            ),
+            "/api.frankerfacez.com/v1/set/global" => json(
+                r#"{"default_sets":[3],"sets":{"3":{"id":3,"emoticons":[{"id":9,"name":"ZreknarF","width":40,"height":30,"owner":{"display_name":"Dan"},"urls":{"1":"//cdn.frankerfacez.com/emote/9/1","2":"//cdn.frankerfacez.com/emote/9/2","4":"//cdn.frankerfacez.com/emote/9/4"}}]}}}"#.into(),
+            ),
+            "/7tv.io/v3/emote-sets/global" => json(format!(
+                r#"{{"emotes":[{}]}}"#,
+                seventv("raintime", "RainTime", 1, 28)
+            )),
+            "/7tv.io/v3/users/twitch/1" => json(format!(
+                r#"{{"emote_set":{{"emotes":[{},{}]}}}}"#,
+                seventv("okaychamp", "OkayChamp", 0, 28),
+                seventv("wide", "wideSpeedLaugh3", 0, 84)
+            )),
+            p if p.starts_with("/api.") || p.starts_with("/7tv.io/") => None,
+            p => Some((draw(p), "image/png")),
+        }
+    }
+
+    /// Draws a solid image whose color comes from the path. Its size follows
+    /// the path: 2x and 4x images are bigger; "wide" emotes are 3:1; badges
+    /// are 18 px; catJAM is an animated GIF.
+    fn draw(path: &str) -> Vec<u8> {
+        let hash = path
+            .bytes()
+            .fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(u32::from(b)));
+        let scale = if path.contains("2x") || path.ends_with("/2") || path.ends_with("2.0") {
+            2
+        } else if path.contains("4x")
+            || path.contains("3x")
+            || path.ends_with("/4")
+            || path.ends_with("/3")
+            || path.ends_with("3.0")
+        {
+            4
+        } else {
+            1
+        };
+        let (w, h) = if path.contains("/badges/") {
+            (18, 18)
+        } else if path.contains("/wide/") {
+            (84, 28)
+        } else if path.contains("/emote/9/") {
+            (40, 30)
+        } else {
+            (28, 28)
+        };
+        let color = Rgba([
+            (hash >> 16) as u8 | 0x40,
+            (hash >> 8) as u8 | 0x40,
+            hash as u8 | 0x40,
+            255,
+        ]);
+        let image = RgbaImage::from_fn(w * scale, h * scale, |x, y| {
+            let edge = x < scale || y < scale || x >= (w - 1) * scale || y >= (h - 1) * scale;
+            if edge {
+                Rgba([255, 255, 255, 255])
+            } else {
+                color
+            }
+        });
+        let mut out = Vec::new();
+        if path.contains("catjam") {
+            let mut encoder = GifEncoder::new(&mut out);
+            encoder.set_repeat(Repeat::Infinite).unwrap();
+            for shade in [0u8, 128] {
+                let mut frame = image.clone();
+                for p in frame.pixels_mut() {
+                    p.0[0] = p.0[0].wrapping_add(shade);
+                }
+                let delay = Delay::from_numer_denom_ms(300, 1);
+                encoder
+                    .encode_frame(Frame::from_parts(frame, 0, 0, delay))
+                    .unwrap();
+            }
+        } else {
+            image
+                .write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
+                .unwrap();
+        }
+        out
+    }
+
+    pub async fn serve() {
+        let listener = TcpListener::bind("127.0.0.1:6681")
+            .await
+            .expect("port 6681 in use");
+        println!("fake emote servers on http://127.0.0.1:6681");
+        loop {
+            let Ok((mut tcp, _)) = listener.accept().await else {
+                continue;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0; 8192];
+                let Ok(n) = tcp.read(&mut buf).await else {
+                    return;
+                };
+                let request = String::from_utf8_lossy(&buf[..n]);
+                let path = request.split(' ').nth(1).unwrap_or("/").to_owned();
+                let response = match respond(&path) {
+                    Some((body, kind)) => {
+                        let mut r = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .into_bytes();
+                        r.extend(body);
+                        r
+                    }
+                    None => {
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_vec()
+                    }
+                };
+                let _ = tcp.write_all(&response).await;
+            });
+        }
+    }
 }

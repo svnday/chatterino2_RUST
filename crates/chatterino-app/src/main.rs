@@ -15,6 +15,8 @@
 mod accounts;
 mod app;
 mod chat_view;
+mod emotes;
+mod images;
 
 fn main() -> eframe::Result {
     tracing_subscriber::fmt()

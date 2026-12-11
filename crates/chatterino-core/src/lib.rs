@@ -6,12 +6,14 @@
 pub mod color;
 mod message;
 pub mod send;
+pub mod words;
 
 use std::collections::VecDeque;
 
 use chatterino_twitch::{ClientEvent, RoomState, TwitchEvent};
 
 pub use message::{Message, MessageKind, Rgb};
+pub use words::{EmoteSets, Word};
 
 /// How many messages a channel keeps. Chatterino's default.
 pub const DEFAULT_MESSAGE_LIMIT: usize = 1000;
@@ -29,6 +31,12 @@ pub struct Channel {
     pub is_staff: bool,
     /// The last message we sent, to get around Twitch's duplicate check.
     pub last_sent_message: String,
+    /// This channel's FFZ, BTTV and 7TV emotes.
+    pub emotes: EmoteSets,
+    /// Global emotes, shared by every channel.
+    pub global_emotes: EmoteSets,
+    /// Numbers messages so views can cache their layout.
+    next_seq: u64,
     limit: usize,
 }
 
@@ -50,11 +58,16 @@ impl Channel {
             is_vip: false,
             is_staff: false,
             last_sent_message: String::new(),
+            emotes: EmoteSets::default(),
+            global_emotes: EmoteSets::default(),
+            next_seq: 0,
             limit: limit.max(1),
         }
     }
 
-    pub fn push(&mut self, message: Message) {
+    pub fn push(&mut self, mut message: Message) {
+        message.seq = self.next_seq;
+        self.next_seq += 1;
         if self.messages.len() == self.limit {
             self.messages.pop_front();
         }
@@ -72,14 +85,15 @@ impl Channel {
     pub fn apply(&mut self, event: &TwitchEvent) -> bool {
         match event {
             TwitchEvent::Message(m) if m.channel == self.name => {
-                self.push(Message::from_chat(m));
+                let msg = Message::from_chat(m, &self.emotes, &self.global_emotes);
+                self.push(msg);
             }
             TwitchEvent::UserNotice(n) if n.channel == self.name => {
                 if !n.system_message.is_empty() {
                     self.push(Message::system(&n.system_message));
                 }
                 if let Some(m) = &n.message {
-                    let mut msg = Message::from_chat(m);
+                    let mut msg = Message::from_chat(m, &self.emotes, &self.global_emotes);
                     msg.highlighted = true;
                     self.push(msg);
                 }
@@ -194,6 +208,7 @@ pub struct ChatState {
     /// The connection status line, e.g. "Connected as justinfan123".
     pub status: String,
     pub connected: bool,
+    pub global_emotes: EmoteSets,
 }
 
 impl ChatState {
@@ -201,9 +216,22 @@ impl ChatState {
         self.channels.iter().find(|c| c.name == name)
     }
 
+    /// Sets the global emotes for every channel, now and later.
+    pub fn set_global_emotes(&mut self, emotes: EmoteSets) {
+        for channel in &mut self.channels {
+            channel.global_emotes = emotes.clone();
+        }
+        self.global_emotes = emotes;
+    }
+
+    pub fn channel_mut(&mut self, name: &str) -> Option<&mut Channel> {
+        self.channels.iter_mut().find(|c| c.name == name)
+    }
+
     /// Adds a channel if it isn't open yet. Returns its index.
     pub fn open(&mut self, name: &str) -> usize {
-        let channel = Channel::new(name);
+        let mut channel = Channel::new(name);
+        channel.global_emotes = self.global_emotes.clone();
         if let Some(i) = self.channels.iter().position(|c| c.name == channel.name) {
             return i;
         }
