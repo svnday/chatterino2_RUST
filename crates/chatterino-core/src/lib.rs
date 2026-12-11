@@ -4,6 +4,7 @@
 //! can draw. It does no networking and no drawing, so it is easy to test.
 
 pub mod color;
+pub mod highlights;
 pub mod layout;
 mod message;
 pub mod send;
@@ -11,13 +12,104 @@ pub mod words;
 
 use std::collections::VecDeque;
 
-use chatterino_twitch::{ClientEvent, RoomState, TwitchEvent};
+use chatterino_twitch::{ChatMessage, ClientEvent, RoomState, TwitchEvent};
+
+use highlights::{
+    AnnouncementColor, CheckParams, HighlightController, HighlightSettings, MessageTraits, Sound,
+};
 
 pub use message::{Message, MessageKind, Rgb};
 pub use words::{EmoteSets, Word};
 
 /// How many messages a channel keeps. Chatterino's default.
 pub const DEFAULT_MESSAGE_LIMIT: usize = 1000;
+
+/// The special channel highlighted messages are copied to.
+pub const MENTIONS_CHANNEL: &str = "/mentions";
+/// The special channel whispers go to.
+pub const WHISPERS_CHANNEL: &str = "/whispers";
+
+/// `MessageFlag::Subscription` message types (`SUB_MESSAGE_TYPES` in
+/// `MessageBuilder.cpp`).
+const SUB_MESSAGE_TYPES: [&str; 4] = ["sub", "subgift", "resub", "submysterygift"];
+
+/// What highlights need to know about who is logged in.
+#[derive(Debug, Clone, Copy)]
+pub struct Highlighter<'a> {
+    pub controller: &'a HighlightController,
+    /// The logged-in login, `None` when anonymous.
+    pub login: Option<&'a str>,
+}
+
+/// A message that triggered a highlight (`HighlightAlert`): what to play
+/// and whether to flash the taskbar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HighlightAlert {
+    pub channel: String,
+    pub sound: Option<Sound>,
+    pub window_alert: bool,
+}
+
+/// `MessageBuilder::parseMessageTags`: message flags from the `msg-id` tag.
+pub fn traits_from_msg_id(msg_id: &str, announcement_color: Option<&str>) -> MessageTraits {
+    let mut t = MessageTraits::default();
+    match msg_id {
+        "" => {}
+        "highlighted-message" => t.redeemed = true,
+        id if SUB_MESSAGE_TYPES.contains(&id) => t.subscription = true,
+        "announcement" => {
+            t.announcement = true;
+            t.announcement_color = announcement_color
+                .map_or_else(AnnouncementColor::default, AnnouncementColor::parse);
+        }
+        // TODO (C++ too): don't label modiversary messages as watch streaks.
+        "viewermilestone" | "modiversary" => t.watch_streak = true,
+        _ => t.uncategorized_notification = true,
+    }
+    t
+}
+
+fn chat_traits(m: &ChatMessage) -> MessageTraits {
+    let mut t = traits_from_msg_id(m.msg_id.as_deref().unwrap_or_default(), None);
+    t.first_message = m.first_message && !m.text.is_empty();
+    // RedeemedChannelPointReward
+    t.redeemed |= m.custom_reward_id.is_some();
+    t
+}
+
+impl Highlighter<'_> {
+    /// Runs the highlight checks on `msg` and sets its highlight flags
+    /// (`MessageBuilder::parseHighlights`).
+    pub fn apply(
+        &self,
+        msg: &mut Message,
+        text: &str,
+        traits: MessageTraits,
+        alerts: &mut Vec<HighlightAlert>,
+    ) {
+        let login = msg.sender_login.clone().unwrap_or_default();
+        let Some(result) = self.controller.check(&CheckParams {
+            sender_login: &login,
+            text,
+            badges: &msg.badges,
+            traits,
+            is_self: self.login.is_some_and(|me| me.eq_ignore_ascii_case(&login)),
+        }) else {
+            return;
+        };
+        msg.highlighted = true;
+        msg.highlight_color = result.color;
+        msg.show_in_mentions = result.show_in_mentions;
+        // MessageBuilder::triggerHighlights
+        if result.alert || result.sound.is_some() {
+            alerts.push(HighlightAlert {
+                channel: msg.channel.clone(),
+                sound: result.sound,
+                window_alert: result.alert,
+            });
+        }
+    }
+}
 
 /// One joined channel and its message history.
 #[derive(Debug, Clone)]
@@ -75,27 +167,65 @@ impl Channel {
         self.messages.push_back(message);
     }
 
+    /// `/mentions`, `/whispers` and other channels that aren't a Twitch
+    /// channel to join.
+    pub fn is_special(&self) -> bool {
+        self.name.starts_with('/')
+    }
+
     /// Whether `login` (the current user) gets the higher chat rate limit
     /// here: mods, VIPs and the broadcaster. (`TwitchChannel::hasHighRateLimit`.)
     pub fn has_high_rate_limit(&self, login: &str) -> bool {
         self.is_mod || self.is_vip || self.name.eq_ignore_ascii_case(login)
     }
 
-    /// Applies a Twitch event addressed to this channel. Returns `false` if
-    /// the event is for another channel or isn't shown.
+    /// Applies a Twitch event addressed to this channel, without
+    /// highlights. Returns `false` if the event is for another channel or
+    /// isn't shown.
     pub fn apply(&mut self, event: &TwitchEvent) -> bool {
+        let none = HighlightController::default();
+        let highlighter = Highlighter {
+            controller: &none,
+            login: None,
+        };
+        self.apply_highlighted(event, &highlighter, &mut Vec::new())
+    }
+
+    /// Like [`Channel::apply`], running highlights on new messages. Alerts
+    /// for highlighted messages are added to `alerts`.
+    pub fn apply_highlighted(
+        &mut self,
+        event: &TwitchEvent,
+        highlighter: &Highlighter<'_>,
+        alerts: &mut Vec<HighlightAlert>,
+    ) -> bool {
         match event {
             TwitchEvent::Message(m) if m.channel == self.name => {
-                let msg = Message::from_chat(m, &self.emotes, &self.global_emotes);
+                let mut msg = Message::from_chat(m, &self.emotes, &self.global_emotes);
+                highlighter.apply(&mut msg, &m.text, chat_traits(m), alerts);
                 self.push(msg);
             }
             TwitchEvent::UserNotice(n) if n.channel == self.name => {
+                let traits = traits_from_msg_id(&n.kind, n.raw.tags.get("msg-param-color"));
                 if !n.system_message.is_empty() {
-                    self.push(Message::system(&n.system_message));
+                    // makeSystemMessageWithUser: highlights run on the system text.
+                    let mut msg = Message::system(&n.system_message);
+                    msg.channel = self.name.clone();
+                    msg.sender_login = n.raw.tags.get("login").map(str::to_owned);
+                    let mut sys_alerts = Vec::new();
+                    highlighter.apply(&mut msg, &n.system_message, traits, &mut sys_alerts);
+                    msg.sender_login = None;
+                    // `historical` messages don't play sounds.
+                    if !n.raw.tags.contains("historical") {
+                        alerts.extend(sys_alerts);
+                    }
+                    self.push(msg);
                 }
                 if let Some(m) = &n.message {
                     let mut msg = Message::from_chat(m, &self.emotes, &self.global_emotes);
-                    msg.highlighted = true;
+                    let mut traits = traits;
+                    traits.first_message = m.first_message;
+                    highlighter.apply(&mut msg, &m.text, traits, alerts);
                     self.push(msg);
                 }
             }
@@ -203,18 +333,82 @@ pub fn format_duration(secs: u64) -> String {
 }
 
 /// Every open channel, plus connection status, fed from client events.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ChatState {
     pub channels: Vec<Channel>,
     /// The connection status line, e.g. "Connected as justinfan123".
     pub status: String,
     pub connected: bool,
     pub global_emotes: EmoteSets,
+    /// `TwitchIrcServer::mentionsChannel`: every highlighted message that
+    /// asked to be shown in mentions, from every channel.
+    pub mentions: Channel,
+    /// `TwitchIrcServer::whispersChannel`.
+    pub whispers: Channel,
+    /// Highlights waiting to play a sound or flash the window.
+    pub alerts: Vec<HighlightAlert>,
+    /// `TwitchIrcServer::lastUserThatWhisperedMe`, for `/r`.
+    pub last_user_that_whispered_me: Option<String>,
+    /// `/whispers/enableInlineWhispers`: also show whispers in every
+    /// open channel.
+    pub inline_whispers: bool,
+    /// The logged-in login, `None` when anonymous.
+    login: Option<String>,
+    highlight_settings: HighlightSettings,
+    highlights: HighlightController,
+}
+
+impl Default for ChatState {
+    fn default() -> Self {
+        Self {
+            channels: Vec::new(),
+            status: String::new(),
+            connected: false,
+            global_emotes: EmoteSets::default(),
+            mentions: Channel::new(MENTIONS_CHANNEL),
+            whispers: Channel::new(WHISPERS_CHANNEL),
+            alerts: Vec::new(),
+            last_user_that_whispered_me: None,
+            inline_whispers: true,
+            login: None,
+            highlight_settings: HighlightSettings::default(),
+            highlights: HighlightController::new(&HighlightSettings::default(), None),
+        }
+    }
 }
 
 impl ChatState {
+    /// A regular channel, or `/mentions` or `/whispers`.
     pub fn channel(&self, name: &str) -> Option<&Channel> {
-        self.channels.iter().find(|c| c.name == name)
+        match name {
+            MENTIONS_CHANNEL => Some(&self.mentions),
+            WHISPERS_CHANNEL => Some(&self.whispers),
+            _ => self.channels.iter().find(|c| c.name == name),
+        }
+    }
+
+    pub fn highlight_settings(&self) -> &HighlightSettings {
+        &self.highlight_settings
+    }
+
+    /// Replaces the highlight settings and rebuilds the checks
+    /// (`HighlightController::rebuildChecks`).
+    pub fn set_highlight_settings(&mut self, settings: HighlightSettings) {
+        self.highlight_settings = settings;
+        self.rebuild_highlights();
+    }
+
+    /// Sets the logged-in user (`None` for anonymous), which "Your
+    /// username" highlights match.
+    pub fn set_login(&mut self, login: Option<&str>) {
+        self.login = login
+            .filter(|l| !l.is_empty() && !l.starts_with("justinfan"))
+            .map(str::to_lowercase);
+        self.rebuild_highlights();
+    }
+
+    fn rebuild_highlights(&mut self) {
+        self.highlights = HighlightController::new(&self.highlight_settings, self.login.as_deref());
     }
 
     /// Sets the global emotes for every channel, now and later.
@@ -226,12 +420,20 @@ impl ChatState {
     }
 
     pub fn channel_mut(&mut self, name: &str) -> Option<&mut Channel> {
-        self.channels.iter_mut().find(|c| c.name == name)
+        match name {
+            MENTIONS_CHANNEL => Some(&mut self.mentions),
+            WHISPERS_CHANNEL => Some(&mut self.whispers),
+            _ => self.channels.iter_mut().find(|c| c.name == name),
+        }
     }
 
     /// Adds a channel if it isn't open yet. Returns its index.
     pub fn open(&mut self, name: &str) -> usize {
         let mut channel = Channel::new(name);
+        if name.starts_with('/') {
+            // Special channels keep their slash.
+            channel.name = name.to_lowercase();
+        }
         channel.global_emotes = self.global_emotes.clone();
         if let Some(i) = self.channels.iter().position(|c| c.name == channel.name) {
             return i;
@@ -249,10 +451,11 @@ impl ChatState {
         match event {
             ClientEvent::Connected { login } => {
                 self.connected = true;
+                self.set_login(Some(login));
                 self.status = format!("Connected as {login}");
                 // TwitchIrcServer::onReadConnected: "reconnected" replaces
                 // a trailing "disconnected", otherwise add "connected".
-                for channel in &mut self.channels {
+                for channel in self.channels.iter_mut().filter(|c| !c.is_special()) {
                     match channel.messages.back_mut() {
                         Some(last) if last.disconnected_marker => {
                             *last = Message::system("reconnected");
@@ -264,7 +467,7 @@ impl ChatState {
             ClientEvent::Disconnected { reason, retry_in } => {
                 // TwitchIrcServer::onDisconnected, once per outage.
                 if self.connected {
-                    for channel in &mut self.channels {
+                    for channel in self.channels.iter_mut().filter(|c| !c.is_special()) {
                         let mut msg = Message::system("disconnected");
                         msg.disconnected_marker = true;
                         channel.push(msg);
@@ -279,16 +482,75 @@ impl ChatState {
             ClientEvent::AuthFailed { reason } => {
                 self.connected = false;
                 self.status = format!("Login failed: {reason}");
-                for channel in &mut self.channels {
+                for channel in self.channels.iter_mut().filter(|c| !c.is_special()) {
                     channel.push(Message::system(&format!("Login failed: {reason}")));
                 }
             }
+            ClientEvent::Event(TwitchEvent::Whisper(m)) => self.add_whisper(m),
             ClientEvent::Event(event) => {
+                let highlighter = Highlighter {
+                    controller: &self.highlights,
+                    login: self.login.as_deref(),
+                };
+                let mut mentions = Vec::new();
                 for channel in &mut self.channels {
-                    channel.apply(event);
+                    if channel.is_special() {
+                        continue;
+                    }
+                    let before = channel.messages.back().map(|m| m.seq);
+                    if !channel.apply_highlighted(event, &highlighter, &mut self.alerts) {
+                        continue;
+                    }
+                    // IrcMessageHandler::addMessage: highlighted messages
+                    // that show in mentions are copied there once, even if
+                    // the channel is open in several tabs.
+                    for msg in channel.messages.iter().rev() {
+                        if Some(msg.seq) == before {
+                            break;
+                        }
+                        if msg.highlighted
+                            && msg.show_in_mentions
+                            && !mentions.iter().any(|m: &Message| {
+                                m.id.is_some() && m.id == msg.id && m.channel == msg.channel
+                            })
+                        {
+                            mentions.push(msg.clone());
+                        }
+                    }
+                }
+                for msg in mentions.into_iter().rev() {
+                    self.mentions.push(msg);
                 }
             }
         }
+    }
+}
+
+impl ChatState {
+    /// `IrcMessageHandler::handleWhisperMessage`.
+    fn add_whisper(&mut self, m: &ChatMessage) {
+        let mut msg = Message::from_chat(m, &EmoteSets::default(), &self.global_emotes);
+        msg.channel = WHISPERS_CHANNEL.to_owned();
+        msg.whisper_to = Some(m.channel.clone());
+        self.last_user_that_whispered_me = Some(m.sender_login.clone());
+        let highlighter = Highlighter {
+            controller: &self.highlights,
+            login: self.login.as_deref(),
+        };
+        let traits = MessageTraits {
+            received_whisper: true,
+            ..MessageTraits::default()
+        };
+        highlighter.apply(&mut msg, &m.text, traits, &mut self.alerts);
+        if msg.show_in_mentions {
+            self.mentions.push(msg.clone());
+        }
+        if self.inline_whispers {
+            for channel in self.channels.iter_mut().filter(|c| !c.is_special()) {
+                channel.push(msg.clone());
+            }
+        }
+        self.whispers.push(msg);
     }
 }
 
@@ -355,13 +617,87 @@ mod tests {
 
     #[test]
     fn user_notices_show_system_text_and_message() {
-        let mut channel = Channel::new("chan");
-        channel.apply(&event(
+        let mut state = ChatState::default();
+        state.open("chan");
+        state.apply(&ClientEvent::Event(event(
             "@msg-id=resub;system-msg=bob\\ssubscribed :tmi.twitch.tv USERNOTICE #chan :hype",
-        ));
+        )));
+        let channel = state.channel("chan").unwrap();
         assert_eq!(channel.messages[0].kind, MessageKind::System);
         assert_eq!(channel.messages[1].text, "hype");
-        assert!(channel.messages[1].highlighted);
+        // The Subscriptions highlight colors both.
+        let purple = Some(highlights::Rgba::new(196, 102, 255, 100));
+        assert!(channel.messages.iter().all(|m| m.highlight_color == purple));
+        assert!(state.mentions.messages.is_empty());
+    }
+
+    #[test]
+    fn mentions_are_highlighted_and_copied_once() {
+        let mut state = ChatState::default();
+        state.open("a");
+        state.open("b");
+        state.apply(&ClientEvent::Connected { login: "Me".into() });
+        state.apply(&ClientEvent::Event(event(
+            "@id=1 :x!x@x PRIVMSG #a :hey @me",
+        )));
+        state.apply(&ClientEvent::Event(event("@id=2 :x!x@x PRIVMSG #b :hey")));
+        state.apply(&ClientEvent::Event(event(
+            "@id=3 :me!me@me PRIVMSG #b :me me me",
+        )));
+        let a = state.channel("a").unwrap();
+        assert!(a.messages.back().unwrap().highlighted);
+        assert_eq!(state.mentions.messages.len(), 1);
+        assert_eq!(state.mentions.messages[0].channel, "a");
+        assert_eq!(state.channel(MENTIONS_CHANNEL).unwrap().messages.len(), 1);
+        assert_eq!(state.alerts.len(), 1);
+        assert!(state.alerts[0].window_alert);
+        assert_eq!(state.alerts[0].channel, "a");
+    }
+
+    #[test]
+    fn anonymous_users_get_no_username_highlights() {
+        let mut state = ChatState::default();
+        state.open("a");
+        state.apply(&ClientEvent::Connected {
+            login: "justinfan123".into(),
+        });
+        state.apply(&ClientEvent::Event(event(
+            ":x!x@x PRIVMSG #a :justinfan123",
+        )));
+        assert!(!state.channel("a").unwrap().messages[1].highlighted);
+    }
+
+    #[test]
+    fn whispers_go_to_whispers_and_inline() {
+        let mut state = ChatState::default();
+        state.open("a");
+        state.open(WHISPERS_CHANNEL);
+        state.apply(&ClientEvent::Connected { login: "me".into() });
+        state.apply(&ClientEvent::Event(event(
+            "@display-name=Bob :bob!bob@bob WHISPER me :psst",
+        )));
+        let w = &state.whispers.messages[0];
+        assert_eq!(w.text, "psst");
+        assert_eq!(w.whisper_to.as_deref(), Some("me"));
+        assert_eq!(state.last_user_that_whispered_me.as_deref(), Some("bob"));
+        assert!(w.highlighted, "the Whispers highlight");
+        assert!(!w.show_in_mentions);
+        assert_eq!(
+            state.channel("a").unwrap().messages.back().unwrap().text,
+            "psst"
+        );
+        assert!(state.channels[1].messages.is_empty(), "placeholder tab");
+    }
+
+    #[test]
+    fn msg_ids_set_highlight_traits() {
+        assert!(traits_from_msg_id("subgift", None).subscription);
+        assert!(traits_from_msg_id("highlighted-message", None).redeemed);
+        let a = traits_from_msg_id("announcement", Some("BLUE"));
+        assert!(a.announcement);
+        assert_eq!(a.announcement_color, AnnouncementColor::Blue);
+        assert!(traits_from_msg_id("raid", None).uncategorized_notification);
+        assert_eq!(traits_from_msg_id("", None), MessageTraits::default());
     }
 
     #[test]

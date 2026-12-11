@@ -12,7 +12,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use chatterino_core::{Channel, Message, MessageKind, Rgb, Word};
+use chatterino_core::highlights::Rgba;
+use chatterino_core::{Channel, MENTIONS_CHANNEL, Message, MessageKind, Rgb, Word};
 use chatterino_providers::ImageSet;
 use eframe::egui::{self, Color32, FontId, Galley, Pos2, Rect, Sense, Vec2, pos2, vec2};
 
@@ -30,7 +31,6 @@ const TIMESTAMP_COLOR: Color32 = Color32::from_gray(120);
 const TEXT_COLOR: Color32 = Color32::from_gray(225);
 const SYSTEM_COLOR: Color32 = Color32::from_gray(150);
 const DISABLED_COLOR: Color32 = Color32::from_gray(95);
-const HIGHLIGHT_BG: Color32 = Color32::from_rgb(0x3A, 0x2A, 0x55);
 /// Stale layouts redone per frame outside the visible area.
 const RELAYOUT_BUDGET: usize = 50;
 
@@ -59,7 +59,8 @@ struct Layout {
     /// after it arrives (timeouts, deletions).
     state: (bool, bool),
     height: f32,
-    highlighted: bool,
+    /// The highlight color blended over the background, if any.
+    highlight: Option<Color32>,
     items: Vec<Item>,
 }
 
@@ -107,6 +108,10 @@ impl ChatView {
                     images,
                     badges,
                     channel: &channel.name,
+                    // Channel::shouldIgnoreHighlights
+                    ignore_highlights: channel.is_special(),
+                    // ChannelView: MessageElementFlag::ChannelName
+                    show_channel_name: channel.name == MENTIONS_CHANNEL,
                     width,
                     ppp,
                 };
@@ -159,11 +164,12 @@ impl ChatView {
                         continue;
                     }
                     let origin = rect.min + vec2(0.0, msg_top);
-                    if layout.highlighted {
+                    if let Some(color) = layout.highlight {
+                        // blendColors: the highlight's alpha over the background.
                         painter.rect_filled(
                             Rect::from_min_size(origin, vec2(width, layout.height)),
                             0.0,
-                            HIGHLIGHT_BG,
+                            color,
                         );
                     }
                     for item in &layout.items {
@@ -223,6 +229,8 @@ struct LayoutCtx<'a> {
     images: &'a mut ImageStore,
     badges: &'a Badges,
     channel: &'a str,
+    ignore_highlights: bool,
+    show_channel_name: bool,
     width: f32,
     ppp: f32,
 }
@@ -359,6 +367,10 @@ impl LayoutCtx<'_> {
         let dim = msg.disabled;
         let text_color = if dim { DISABLED_COLOR } else { TEXT_COLOR };
 
+        // MessageBuilder::appendChannelName, shown in /mentions.
+        if self.show_channel_name && !msg.channel.is_empty() && !msg.channel.starts_with('/') {
+            self.text(&mut lines, &format!("#{}", msg.channel), SYSTEM_COLOR, true);
+        }
         let time = msg.time.format(TIMESTAMP_FORMAT).to_string();
         self.text(&mut lines, &time, TIMESTAMP_COLOR, true);
 
@@ -375,7 +387,12 @@ impl LayoutCtx<'_> {
             } else {
                 rgb(msg.name_color)
             };
-            if msg.is_action {
+            if let Some(to) = &msg.whisper_to {
+                // appendUsername for a received whisper: `sender -> me:`.
+                self.text(&mut lines, &msg.display_name, name_color, true);
+                self.text(&mut lines, "->", SYSTEM_COLOR, true);
+                self.text(&mut lines, &format!("{to}:"), text_color, true);
+            } else if msg.is_action {
                 self.text(&mut lines, &msg.display_name, name_color, true);
             } else {
                 let name = format!("{}:", msg.display_name);
@@ -401,7 +418,10 @@ impl LayoutCtx<'_> {
             key,
             state: (msg.disabled, msg.deleted),
             height: lines.y + MARGIN_Y,
-            highlighted: msg.highlighted,
+            highlight: msg
+                .highlight_color
+                .filter(|_| msg.highlighted && !self.ignore_highlights)
+                .map(rgba),
             items: lines.items,
         }
     }
@@ -528,6 +548,10 @@ fn badge_tooltip(title: &str, badge: &chatterino_twitch::Badge, msg: &Message) -
 
 fn rgb([r, g, b]: Rgb) -> Color32 {
     Color32::from_rgb(r, g, b)
+}
+
+fn rgba(c: Rgba) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r, c.g, c.b, c.a)
 }
 
 #[cfg(test)]
