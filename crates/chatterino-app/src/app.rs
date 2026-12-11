@@ -25,6 +25,8 @@ const TABS_KEY: &str = "tabs";
 /// (`/highlighting/highlights2` and `/highlighting/blacklist`). Moves to
 /// the settings store once it is wired into the app.
 const HIGHLIGHTS_KEY: &str = "highlighting";
+/// Ignored phrases (`/ignore/phrases`), likewise until the settings store.
+const IGNORE_PHRASES_KEY: &str = "ignore/phrases";
 /// Chatterino's `/behaviour/allowDuplicateMessages` setting, default on.
 /// Becomes a real setting with the settings store.
 const ALLOW_DUPLICATE_MESSAGES: bool = true;
@@ -171,6 +173,13 @@ impl ChatterinoApp {
             state: {
                 let mut state = ChatState::default();
                 state.status = "Connecting...".to_owned();
+                state.set_ignores(chatterino_core::ignores::IgnoreSettings {
+                    phrases: cc
+                        .storage
+                        .and_then(|s| eframe::get_value(s, IGNORE_PHRASES_KEY))
+                        .unwrap_or_default(),
+                    ..Default::default()
+                });
                 state.set_highlight_settings(
                     cc.storage
                         .and_then(|s| eframe::get_value(s, HIGHLIGHTS_KEY))
@@ -1034,6 +1043,7 @@ impl eframe::App for ChatterinoApp {
         };
         eframe::set_value(storage, TABS_KEY, &saved);
         eframe::set_value(storage, HIGHLIGHTS_KEY, self.state.highlight_settings());
+        eframe::set_value(storage, IGNORE_PHRASES_KEY, &self.state.ignores().phrases);
         self.save_layout();
     }
 
