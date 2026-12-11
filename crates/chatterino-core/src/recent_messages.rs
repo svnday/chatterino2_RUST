@@ -221,6 +221,7 @@ impl Channel {
             controller: &none,
             ignores: &ignores,
             login: None,
+            moderation: crate::moderation::ModerationOptions::default(),
         };
         self.build_recent_messages_highlighted(lines, &highlighter)
     }
@@ -350,6 +351,7 @@ impl ChatState {
             controller: &self.highlights,
             ignores: &self.ignores,
             login: self.login.as_deref(),
+            moderation: self.moderation,
         };
         let channel = self.channels.iter_mut().find(|c| c.name == name)?;
         Some(channel.build_recent_messages_highlighted(lines, &highlighter))

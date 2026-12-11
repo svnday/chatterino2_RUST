@@ -1580,6 +1580,7 @@ impl ChatterinoApp {
 impl eframe::App for ChatterinoApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.chat_view.fade_history = self.settings.get(&keys::FADE_MESSAGE_HISTORY);
+        self.state.moderation = moderation_options(&self.settings);
         while let Ok(event) = self.events.try_recv() {
             if let ClientEvent::AuthFailed { .. } = &event {
                 // The saved token stopped working (revoked or expired).
@@ -1889,6 +1890,25 @@ fn disk_cache(runtime: &Handle) -> DiskCache {
         let _ = tokio::task::spawn_blocking(move || old.remove_old()).await;
     });
     cache
+}
+
+/// `timeoutStackStyle`, `hideDeletionActions` and
+/// `deletedMessageLengthLimit`, for the chat state.
+fn moderation_options(settings: &Settings) -> chatterino_core::moderation::ModerationOptions {
+    use chatterino_core::moderation::TimeoutStackStyle as Core;
+    use chatterino_settings::enums::TimeoutStackStyle as Setting;
+    chatterino_core::moderation::ModerationOptions {
+        stack_style: match settings.get(&keys::TIMEOUT_STACK_STYLE) {
+            Setting::StackHard => Core::StackHard,
+            Setting::DontStackBeyondUserMessage => Core::DontStackBeyondUserMessage,
+            Setting::DontStack => Core::DontStack,
+        },
+        show_deletions: !settings.get(&keys::HIDE_DELETION_ACTIONS),
+        deleted_message_length_limit: usize::try_from(
+            settings.get(&keys::DELETED_MESSAGE_LENGTH_LIMIT),
+        )
+        .unwrap_or(0),
+    }
 }
 
 #[cfg(test)]
