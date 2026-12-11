@@ -25,6 +25,8 @@ eframe = { version = "0.38", features = ["persistence"] }
 egui_extras = { version = "0.38", default-features = false, features = ["svg", "image"] }
 fancy-regex = "0.21"
 fastrand = "2"
+# System fonts by family, weight and style, for the chat font settings.
+fontdb = { version = "0.24", default-features = false, features = ["std", "fs", "memmap"] }
 # Emote and badge images: PNG and JPEG, plus animated GIF and WebP.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 keyring = "4"

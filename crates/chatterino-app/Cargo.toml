@@ -27,6 +27,7 @@ reqwest.workspace = true
 chatterino-twitch.workspace = true
 chrono.workspace = true
 eframe.workspace = true
+fontdb.workspace = true
 keyring.workspace = true
 tracing.workspace = true
 serde_json.workspace = true

@@ -24,6 +24,7 @@ use tokio::runtime::Handle;
 use crate::accounts::{self, Account};
 use crate::chat_view::{ChatAction, ChatView, theme_color as rgba};
 use crate::emotes::EmoteLoader;
+use crate::fonts::{self, FontSettings};
 use crate::images::ImageStore;
 use crate::settings_dialog::view::PageContext;
 use crate::settings_dialog::{Preference, SettingsDialog};
@@ -446,6 +447,7 @@ impl ChatterinoApp {
         };
         app.command_items = commands::completion_items(&app.commands);
         app.load_theme();
+        app.load_fonts();
         app.sync_channels();
         app
     }
@@ -467,6 +469,21 @@ impl ChatterinoApp {
         let os_light = self.ctx.system_theme().map(|t| t == egui::Theme::Light);
         let key = theme::current_key(&name, &light, &dark, os_light).to_owned();
         self.set_theme(Theme::load(&key, &self.themes));
+    }
+
+    /// Installs the chat font and applies the `uiScale` zoom.
+    pub fn load_fonts(&mut self) {
+        let paths = Paths::new(None).ok();
+        let settings_dir = paths.as_ref().map(|p| p.settings.as_path());
+        let fonts = fonts::install(&self.ctx, font_settings(settings_dir));
+        self.chat_view.set_fonts(fonts);
+        let zoom = settings_dir
+            .and_then(|d| read_setting_value(d, "/appearance/uiScale2"))
+            .and_then(|v| v.as_f64())
+            .map_or(1.0, |z| z as f32)
+            .clamp(fonts::MIN_ZOOM, fonts::MAX_ZOOM);
+        self.ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        self.ctx.set_zoom_factor(zoom);
     }
 
     /// `/c2-theme-autoreload`: re-reads the theme file every 500 ms.
@@ -1876,6 +1893,9 @@ impl eframe::App for ChatterinoApp {
                 ));
         }
         self.images.poll();
+        if let Some(zoom) = fonts::zoom_hotkeys(&self.ctx, self.ctx.zoom_factor()) {
+            self.ctx.set_zoom_factor(zoom);
+        }
         if let Some(reload) = &mut self.theme_reload {
             let key = self.theme.key.clone();
             if let Some(theme) = reload.poll(&key, &self.themes, Instant::now()) {
@@ -2198,9 +2218,37 @@ fn moderation_options(settings: &Settings) -> chatterino_core::moderation::Moder
 /// One string from `settings.json` by its C++ path (`/appearance/theme/name`).
 /// Read directly until the app is wired to the settings store.
 fn read_setting(settings_dir: &std::path::Path, path: &str) -> Option<String> {
+    read_setting_value(settings_dir, path)?
+        .as_str()
+        .map(str::to_owned)
+}
+
+fn read_setting_value(settings_dir: &std::path::Path, path: &str) -> Option<serde_json::Value> {
     let text = std::fs::read_to_string(settings_dir.join("settings.json")).ok()?;
     let root: serde_json::Value = serde_json::from_str(&text).ok()?;
-    root.pointer(path)?.as_str().map(str::to_owned)
+    root.pointer(path).cloned()
+}
+
+/// The font settings from `settings.json`, with the C++ defaults.
+fn font_settings(settings_dir: Option<&std::path::Path>) -> FontSettings {
+    let mut fonts = FontSettings::default();
+    let Some(dir) = settings_dir else {
+        return fonts;
+    };
+    if let Some(family) = read_setting(dir, "/appearance/currentFontFamily") {
+        fonts.family = family;
+    }
+    let number = |key| read_setting_value(dir, key).and_then(|v| v.as_f64());
+    if let Some(size) = number("/appearance/currentFontSize") {
+        fonts.size = size as i32;
+    }
+    if let Some(weight) = number("/appearance/currentFontWeight") {
+        fonts.weight = weight as i32;
+    }
+    if let Some(bold) = number("/appearance/boldScale") {
+        fonts.bold_scale = bold as f32;
+    }
+    fonts
 }
 
 /// egui's own widgets in the theme's colors: the window and tab colors for
