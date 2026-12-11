@@ -724,6 +724,7 @@ dependencies = [
 name = "chatterino-core"
 version = "0.1.0"
 dependencies = [
+ "chatterino-helix",
  "chatterino-providers",
  "chatterino-twitch",
  "chrono",

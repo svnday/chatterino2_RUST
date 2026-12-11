@@ -4,8 +4,10 @@
 //! can draw. It does no networking and no drawing, so it is easy to test.
 
 pub mod color;
+pub mod live;
 mod message;
 pub mod send;
+pub mod split_header;
 pub mod words;
 
 use std::collections::VecDeque;
@@ -35,6 +37,8 @@ pub struct Channel {
     pub emotes: EmoteSets,
     /// Global emotes, shared by every channel.
     pub global_emotes: EmoteSets,
+    /// Live status and display name, from Helix.
+    pub live: live::LiveState,
     /// Numbers messages so views can cache their layout.
     next_seq: u64,
     limit: usize,
@@ -60,6 +64,7 @@ impl Channel {
             last_sent_message: String::new(),
             emotes: EmoteSets::default(),
             global_emotes: EmoteSets::default(),
+            live: live::LiveState::default(),
             next_seq: 0,
             limit: limit.max(1),
         }
