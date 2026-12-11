@@ -15,6 +15,7 @@
 
 pub mod enums;
 pub mod keys;
+pub mod nicknames;
 mod store;
 mod value;
 

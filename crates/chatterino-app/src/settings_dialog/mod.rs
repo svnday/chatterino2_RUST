@@ -8,6 +8,8 @@
 //! the window keeps the changes without saving, like the C++ dialog.
 
 pub mod general;
+pub mod nicknames;
+pub mod table;
 pub mod view;
 
 use std::path::Path;
@@ -160,6 +162,7 @@ pub struct SettingsDialog {
     /// pages in C++).
     general: Option<Vec<Item>>,
     general_view: PageView,
+    nicknames_table: table::EditableTable,
     confirm_clear_cache: bool,
     font: FontDialog,
     error: Option<String>,
@@ -176,6 +179,7 @@ impl Default for SettingsDialog {
             focus_search: false,
             general: None,
             general_view: PageView::default(),
+            nicknames_table: table::EditableTable::default(),
             confirm_clear_cache: false,
             font: FontDialog::default(),
             error: None,
@@ -300,6 +304,7 @@ impl SettingsDialog {
             .map(|t| {
                 let page_matches = match t.tab {
                     Tab::General => view::filter(&general, &query).any || query.is_empty(),
+                    Tab::Nicknames => nicknames::filter(settings, &query),
                     _ => false,
                 };
                 page_matches || contains_ci(t.name, &query)
@@ -381,6 +386,9 @@ impl SettingsDialog {
                     for action in actions {
                         self.run(action, settings, page_ctx);
                     }
+                }
+                Tab::Nicknames => {
+                    nicknames::show(ui, &mut self.nicknames_table, settings, &query);
                 }
                 other => {
                     let name = self
