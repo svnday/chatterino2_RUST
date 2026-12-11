@@ -11,6 +11,8 @@ pub mod about;
 pub mod accounts;
 pub mod external_tools;
 pub mod general;
+pub mod highlights;
+pub mod ignores;
 pub mod nicknames;
 pub mod notifications;
 pub mod table;
@@ -167,6 +169,8 @@ pub struct SettingsDialog {
     general: Option<Vec<Item>>,
     general_view: PageView,
     nicknames_table: table::EditableTable,
+    highlights: highlights::HighlightsPage,
+    ignores: ignores::IgnoresPage,
     confirm_clear_cache: bool,
     font: FontDialog,
     /// A message box: title and text (`QMessageBox::information/warning`).
@@ -194,6 +198,8 @@ impl Default for SettingsDialog {
             general: None,
             general_view: PageView::default(),
             nicknames_table: table::EditableTable::default(),
+            highlights: highlights::HighlightsPage::default(),
+            ignores: ignores::IgnoresPage::default(),
             confirm_clear_cache: false,
             font: FontDialog::default(),
             message: None,
@@ -442,6 +448,8 @@ impl SettingsDialog {
                 Tab::Nicknames => {
                     nicknames::show(ui, &mut self.nicknames_table, settings, &query);
                 }
+                Tab::Highlights => self.highlights.show(ui, settings),
+                Tab::Ignores => self.ignores.show(ui, settings, &page_ctx.blocked_users),
                 other => {
                     let name = self
                         .tabs

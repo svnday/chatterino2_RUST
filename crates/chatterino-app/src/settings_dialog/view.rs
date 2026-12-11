@@ -333,6 +333,8 @@ pub struct PageContext {
     pub cache_dir: Option<std::path::PathBuf>,
     /// The chat font's current family and size, for the font row.
     pub font_label: String,
+    /// The current account's blocked users (Ignores page).
+    pub blocked_users: Vec<String>,
 }
 
 /// Builder for an item list, mirroring the `GeneralPageView` calls.
