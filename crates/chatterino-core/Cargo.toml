@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+chatterino-providers.workspace = true
 chatterino-twitch.workspace = true
 chrono.workspace = true
 

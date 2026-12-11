@@ -26,14 +26,14 @@ each pull request lists the C++ files it was ported from.
 
 ## Workspace layout
 
-| Crate                  | Purpose                                                     | Status  |
-| ---------------------- | ----------------------------------------------------------- | ------- |
-| `chatterino-irc`       | IRCv3 parsing/serialization, no networking                  | Done    |
-| `chatterino-twitch`    | Twitch IRC connection, typed chat events, reconnects        | Done    |
-| `chatterino-cli`       | Terminal tool that prints chat, for testing the core        | Done    |
-| `chatterino-core`      | Message model, channels, highlights, settings               | Started |
-| `chatterino-providers` | Emote/badge providers (Twitch, BTTV, FFZ, 7TV), image cache | Phase 3 |
-| `chatterino-app`       | The egui desktop app (`chatterino` binary)                  | Started |
+| Crate                  | Purpose                                                                     | Status  |
+| ---------------------- | --------------------------------------------------------------------------- | ------- |
+| `chatterino-irc`       | IRCv3 parsing/serialization, no networking                                  | Done    |
+| `chatterino-twitch`    | Twitch IRC connection, typed chat events, reconnects                        | Done    |
+| `chatterino-cli`       | Terminal tool that prints chat, for testing the core                        | Done    |
+| `chatterino-core`      | Message model, channels, highlights, settings                               | Started |
+| `chatterino-providers` | Emote/badge providers (Twitch, BTTV, FFZ, 7TV); images are drawn by the app | Started |
+| `chatterino-app`       | The egui desktop app (`chatterino` binary)                                  | Started |
 
 ## Phases
 

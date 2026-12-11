@@ -15,6 +15,9 @@ path = "src/main.rs"
 [dependencies]
 arboard.workspace = true
 chatterino-core.workspace = true
+chatterino-providers.workspace = true
+image.workspace = true
+reqwest.workspace = true
 chatterino-twitch.workspace = true
 chrono.workspace = true
 eframe.workspace = true

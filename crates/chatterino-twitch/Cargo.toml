@@ -23,6 +23,8 @@ tracing.workspace = true
 workspace = true
 
 [dev-dependencies]
+# For fake_twitch's offline emote server.
+image.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 futures-util.workspace = true
