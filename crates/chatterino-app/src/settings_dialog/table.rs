@@ -17,6 +17,8 @@ pub enum ColumnKind {
     Text,
     /// A checkbox (`setBoolItem`).
     Check,
+    /// Text that can't be edited (`setStringItem(.., false)`).
+    ReadOnly,
 }
 
 /// One column: its title, kind and whether it takes the spare width
@@ -46,6 +48,10 @@ pub trait Row {
         false
     }
     fn set_check(&mut self, _column: usize, _value: bool) {}
+    /// A category row shown in a large font (`AccountModel::beforeInsert`).
+    fn is_heading(&self) -> bool {
+        false
+    }
 }
 
 /// What happened in the table this frame.
@@ -180,7 +186,12 @@ impl EditableTable {
         let mut finish_edit = None;
         let body = |mut body: egui_extras::TableBody<'_>| {
             for &index in &visible {
-                body.row(row_height, |mut row| {
+                let height = if rows[index].is_heading() {
+                    row_height + 10.0
+                } else {
+                    row_height
+                };
+                body.row(height, |mut row| {
                     row.set_selected(self.selected == Some(index));
                     for (c, column) in columns.iter().enumerate() {
                         row.col(|ui| match column.kind {
@@ -192,7 +203,7 @@ impl EditableTable {
                                     clicked_row = Some(index);
                                 }
                             }
-                            ColumnKind::Text => {
+                            ColumnKind::Text | ColumnKind::ReadOnly => {
                                 let editing = self
                                     .editing
                                     .as_mut()
@@ -211,7 +222,10 @@ impl EditableTable {
                                         finish_edit = Some(!cancelled);
                                     }
                                 } else {
-                                    let text = rows[index].text(c);
+                                    let mut text = egui::RichText::new(rows[index].text(c));
+                                    if rows[index].is_heading() {
+                                        text = text.size(20.0);
+                                    }
                                     let label = ui.add(
                                         egui::Label::new(text)
                                             .truncate()
@@ -220,7 +234,7 @@ impl EditableTable {
                                     if label.clicked() {
                                         clicked_row = Some(index);
                                     }
-                                    if label.double_clicked() {
+                                    if label.double_clicked() && column.kind == ColumnKind::Text {
                                         self.editing = Some(Editing {
                                             row: index,
                                             column: c,

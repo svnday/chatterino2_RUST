@@ -363,6 +363,7 @@ impl Layout {
 }
 
 /// Strips `<a href="url">text</a>` tags, keeping the text.
+#[cfg(test)]
 pub fn plain_text(rich: &str) -> String {
     rich_segments(rich)
         .into_iter()

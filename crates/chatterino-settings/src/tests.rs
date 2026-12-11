@@ -391,3 +391,22 @@ fn nicknames_match_like_cpp() {
         &json!([{"name": "abc", "replace": "second", "isRegex": false, "isCaseSensitive": false}])
     );
 }
+
+#[test]
+fn snapshot_leaves_accounts_alone_and_remove_works() {
+    let mut s = Settings::in_memory();
+    s.set_raw("/accounts/uid1/username", json!("a"));
+    s.set(&keys::SHOW_TIMESTAMPS, false);
+    s.save_snapshot();
+    s.set(&keys::SHOW_TIMESTAMPS, true);
+    s.set_raw("/accounts/uid2/username", json!("b"));
+    s.remove_raw("/accounts/uid1");
+    s.set(&keys::CURRENT_ACCOUNT, "b".to_owned());
+    s.restore_snapshot();
+    assert!(!s.get(&keys::SHOW_TIMESTAMPS));
+    assert_eq!(s.object_keys("/accounts"), ["uid2", "current"]);
+    assert_eq!(s.get(&keys::CURRENT_ACCOUNT), "b");
+    s.remove_raw("/missing/path");
+    s.remove_raw("/accounts");
+    assert!(s.object_keys("/accounts").is_empty());
+}

@@ -8,6 +8,7 @@
 //! the window keeps the changes without saving, like the C++ dialog.
 
 pub mod about;
+pub mod accounts;
 pub mod external_tools;
 pub mod general;
 pub mod nicknames;
@@ -174,6 +175,9 @@ pub struct SettingsDialog {
     external: Vec<view::Item>,
     external_view: PageView,
     about: about::AboutPage,
+    accounts_table: table::EditableTable,
+    /// The Accounts page's Add was clicked: open the login dialog.
+    login_requested: bool,
 }
 
 impl Default for SettingsDialog {
@@ -195,11 +199,19 @@ impl Default for SettingsDialog {
             external: external_tools::layout(),
             external_view: PageView::default(),
             about: about::AboutPage::default(),
+            accounts_table: table::EditableTable::default(),
+            login_requested: false,
         }
     }
 }
 
 impl SettingsDialog {
+    /// Whether the Accounts page asked for the login dialog since the last
+    /// call.
+    pub fn take_login_request(&mut self) -> bool {
+        std::mem::take(&mut self.login_requested)
+    }
+
     #[cfg(test)]
     pub fn is_open(&self) -> bool {
         self.open
@@ -320,7 +332,10 @@ impl SettingsDialog {
                         view::filter(&self.external, &query).any || query.is_empty()
                     }
                     Tab::Nicknames => nicknames::filter(settings, &query),
-                    Tab::About => about::filter(&query),
+                    // Pages without their own `filterElements` match only
+                    // through `filterItemsRec`, which sees no `S*` widgets
+                    // on these pages.
+                    Tab::About | Tab::Accounts => query.is_empty(),
                     _ => false,
                 };
                 page_matches || contains_ci(t.name, &query)
@@ -414,6 +429,11 @@ impl SettingsDialog {
                     pending.extend(actions);
                 }
                 Tab::About => self.about.show(ui, page_ctx),
+                Tab::Accounts => {
+                    if accounts::show(ui, &mut self.accounts_table, settings) {
+                        self.login_requested = true;
+                    }
+                }
                 Tab::Nicknames => {
                     nicknames::show(ui, &mut self.nicknames_table, settings, &query);
                 }

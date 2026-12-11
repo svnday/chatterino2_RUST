@@ -2,6 +2,8 @@
 //! Credential Manager, macOS Keychain, Secret Service on Linux); only the
 //! login name is stored in the app's settings.
 
+use chatterino_settings::{Settings, keys};
+
 const SERVICE: &str = "chatterino-rust";
 
 /// Chatterino's browser login page. After logging in with Twitch it shows
@@ -136,6 +138,139 @@ impl PastedLogin {
     }
 }
 
+/// `ANONYMOUS_USERNAME_LABEL`: the account switcher's "not logged in" row.
+pub const ANONYMOUS_USERNAME_LABEL: &str = " - anonymous - ";
+
+/// An account in the settings' account list (`/accounts/uid<id>`), like
+/// `TwitchAccountManager::reloadUsers` reads it. The token stays in the
+/// keychain; a `oauthToken` written by the C++ app is still read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredAccount {
+    /// The object's key under `/accounts`, normally `uid<user id>`.
+    pub key: String,
+    pub username: String,
+    pub user_id: String,
+    pub client_id: String,
+}
+
+/// The accounts in settings, sorted by name (`Account::operator<`), one per
+/// name (`addUser`).
+pub fn list(settings: &Settings) -> Vec<StoredAccount> {
+    let mut out: Vec<StoredAccount> = Vec::new();
+    for key in settings.object_keys("/accounts") {
+        if key == "current" {
+            continue;
+        }
+        let get = |field: &str| {
+            settings
+                .get_raw(&format!("/accounts/{key}/{field}"))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .trim()
+                .to_owned()
+        };
+        let (username, user_id, client_id) = (get("username"), get("userID"), get("clientID"));
+        if username.is_empty() || user_id.is_empty() || client_id.is_empty() {
+            continue;
+        }
+        if out
+            .iter()
+            .any(|a| a.username.eq_ignore_ascii_case(&username))
+        {
+            continue;
+        }
+        out.push(StoredAccount {
+            key,
+            username,
+            user_id,
+            client_id,
+        });
+    }
+    out.sort_by(|a, b| a.username.cmp(&b.username));
+    out
+}
+
+/// `TwitchAccountManager::currentUsername` (`/accounts/current`).
+pub fn current_username(settings: &Settings) -> String {
+    settings.get(&keys::CURRENT_ACCOUNT)
+}
+
+/// Makes `username` the current account; an empty name is anonymous.
+pub fn set_current(settings: &mut Settings, username: &str) {
+    settings.set(&keys::CURRENT_ACCOUNT, username.to_owned());
+}
+
+/// The current account with its token, if it is in the list and its token
+/// can be read.
+pub fn load_current(settings: &Settings) -> Option<Account> {
+    let current = current_username(settings);
+    if current.is_empty() {
+        return None;
+    }
+    let stored = list(settings)
+        .into_iter()
+        .find(|a| a.username.eq_ignore_ascii_case(&current))?;
+    let token = load(&stored.username.to_lowercase())
+        .map(|a| a.token)
+        .or_else(|| {
+            settings
+                .get_raw(&format!("/accounts/{}/oauthToken", stored.key))
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+        })
+        .filter(|t| !t.is_empty())?;
+    Some(Account {
+        login: stored.username.to_lowercase(),
+        user_id: stored.user_id,
+        client_id: stored.client_id,
+        token,
+    })
+}
+
+/// `logInWithCredentials`: stores the account (token in the keychain, the
+/// rest under `/accounts/uid<id>`) and makes it the current one.
+pub fn add(settings: &mut Settings, account: &Account) -> Result<(), String> {
+    save(account)?;
+    let base = format!("/accounts/uid{}", account.user_id);
+    settings.set_raw(&format!("{base}/username"), account.login.clone().into());
+    settings.set_raw(&format!("{base}/userID"), account.user_id.clone().into());
+    settings.set_raw(
+        &format!("{base}/clientID"),
+        account.client_id.clone().into(),
+    );
+    set_current(settings, &account.login);
+    Ok(())
+}
+
+/// `TwitchAccountManager::removeUser`: drops the account (and its token);
+/// removing the current account switches to anonymous.
+pub fn remove(settings: &mut Settings, account: &StoredAccount) {
+    settings.remove_raw(&format!("/accounts/{}", account.key));
+    forget(&account.username.to_lowercase());
+    if current_username(settings).eq_ignore_ascii_case(&account.username) {
+        set_current(settings, "");
+    }
+}
+
+/// Moves the single account kept in eframe storage before the account
+/// list existed into settings.
+pub fn migrate_single_account(settings: &mut Settings, login: &str) {
+    if !current_username(settings).is_empty() || !list(settings).is_empty() {
+        return;
+    }
+    let Some(account) = load(login) else {
+        return;
+    };
+    if account.user_id.is_empty() || account.client_id.is_empty() {
+        return;
+    }
+    let base = format!("/accounts/uid{}", account.user_id);
+    settings.set_raw(&format!("{base}/username"), account.login.clone().into());
+    settings.set_raw(&format!("{base}/userID"), account.user_id.into());
+    settings.set_raw(&format!("{base}/clientID"), account.client_id.into());
+    set_current(settings, &account.login);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,5 +308,38 @@ mod tests {
             token: "secret".into(),
         };
         assert!(!format!("{account:?}").contains("secret"));
+    }
+
+    #[test]
+    fn account_list_matches_reload_users() {
+        let mut s = Settings::in_memory();
+        for (key, name, id, client) in [
+            ("uid2", "zed", "2", "c"),
+            ("uid1", "Abc", "1", "c"),
+            ("uid3", "", "3", "c"),
+            ("uid4", "ABC", "4", "c"),
+            ("uid5", "nocid", "5", ""),
+        ] {
+            s.set_raw(&format!("/accounts/{key}/username"), name.into());
+            s.set_raw(&format!("/accounts/{key}/userID"), id.into());
+            s.set_raw(&format!("/accounts/{key}/clientID"), client.into());
+        }
+        set_current(&mut s, "zed");
+        let names: Vec<_> = list(&s).into_iter().map(|a| a.username).collect();
+        assert_eq!(names, ["Abc", "zed"]);
+
+        // A C++ settings file keeps the token in settings.
+        s.set_raw("/accounts/uid2/oauthToken", "tok".into());
+        let current = load_current(&s).unwrap();
+        assert_eq!(
+            (current.login.as_str(), current.token.as_str()),
+            ("zed", "tok")
+        );
+
+        let zed = list(&s).into_iter().find(|a| a.username == "zed").unwrap();
+        remove(&mut s, &zed);
+        assert_eq!(current_username(&s), "");
+        assert!(load_current(&s).is_none());
+        assert_eq!(list(&s).len(), 1);
     }
 }

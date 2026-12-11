@@ -384,34 +384,6 @@ fn person(ui: &mut egui::Ui, name: &str, url: &str, avatar: Option<&str>) {
     });
 }
 
-/// `SettingsPage::filterElements` (`filterItemsRec`): whether any label on
-/// the page contains `query`.
-pub fn filter(query: &str) -> bool {
-    if query.is_empty() {
-        return true;
-    }
-    let q = query.to_lowercase();
-    let has = |t: &str| view::plain_text(t).to_lowercase().contains(&q);
-    [
-        "Version",
-        "About Chatterino...",
-        "Open source software used...",
-        "Attributions...",
-        "People",
-        "show license",
-    ]
-    .iter()
-    .any(|t| has(t))
-        || has(&build_string())
-        || has(running_string())
-        || LICENSES.iter().any(|(n, _, _)| has(n))
-        || ATTRIBUTIONS.iter().any(|t| has(t))
-        || contributors(CONTRIBUTORS).iter().any(|c| match c {
-            Contributor::Header(h) => has(h),
-            Contributor::Person { name, .. } => has(name),
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
