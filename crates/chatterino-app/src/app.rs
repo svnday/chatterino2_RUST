@@ -100,7 +100,168 @@ enum SplitAction {
     Close(SplitId),
     ChangeChannel(SplitId),
     AddSibling(SplitId),
+    /// The header was dragged far enough to pick the split up.
+    StartDrag(SplitId),
+    /// An overlay button: a new split on that side.
+    Insert(SplitId, Direction),
     Chat(SplitId, ChatAction),
+}
+
+/// The dark theme's `splits.dropPreview` and `dropPreviewBorder`.
+const DROP_PREVIEW: egui::Color32 =
+    egui::Color32::from_rgba_unmultiplied_const(0x00, 0x94, 0xff, 0x30);
+const DROP_PREVIEW_BORDER: egui::Color32 = egui::Color32::from_rgb(0x00, 0x94, 0xff);
+
+const OVERLAY_ICONS: [(OverlayButton, &str, &[u8]); 5] = [
+    (
+        OverlayButton::Move,
+        "bytes://split/move.png",
+        include_bytes!("../../../resources/split/move.png"),
+    ),
+    (
+        OverlayButton::Left,
+        "bytes://split/left.png",
+        include_bytes!("../../../resources/split/left.png"),
+    ),
+    (
+        OverlayButton::Right,
+        "bytes://split/right.png",
+        include_bytes!("../../../resources/split/right.png"),
+    ),
+    (
+        OverlayButton::Up,
+        "bytes://split/up.png",
+        include_bytes!("../../../resources/split/up.png"),
+    ),
+    (
+        OverlayButton::Down,
+        "bytes://split/down.png",
+        include_bytes!("../../../resources/split/down.png"),
+    ),
+];
+
+/// `SplitOverlay`, shown over the split under the pointer while Ctrl+Alt
+/// is held: Move in the middle picks the split up, the arrows add a new
+/// split on that side. Arrows only show when the split is big enough.
+fn split_overlay(
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    id: SplitId,
+    rect: egui::Rect,
+) -> Option<SplitAction> {
+    painter.rect_filled(rect, 0.0, egui::Color32::from_black_alpha(150));
+    let icon = 30.0;
+    let button = icon + 8.0;
+    let inner = rect.shrink(1.0);
+    let c = inner.center();
+    let wide = rect.width() > 150.0;
+    let high = rect.height() > 150.0;
+    let place = |b: OverlayButton| -> Option<egui::Pos2> {
+        match b {
+            OverlayButton::Move => Some(c),
+            OverlayButton::Left => wide.then(|| egui::pos2(inner.left() + button / 2.0, c.y)),
+            OverlayButton::Right => wide.then(|| egui::pos2(inner.right() - button / 2.0, c.y)),
+            OverlayButton::Up => high.then(|| egui::pos2(c.x, inner.top() + button / 2.0)),
+            OverlayButton::Down => high.then(|| egui::pos2(c.x, inner.bottom() - button / 2.0)),
+        }
+    };
+    let mut hovered = None;
+    let mut action = None;
+    let layer = painter.layer_id();
+    // The overlay covers the split, so clicks don't reach the chat below.
+    let cover = ui.new_child(egui::UiBuilder::new().layer_id(layer).max_rect(rect));
+    let _ = cover.interact(
+        rect,
+        ui.scope_id().with(("split-overlay", id)),
+        Sense::click_and_drag(),
+    );
+    for (kind, uri, bytes) in OVERLAY_ICONS {
+        let Some(center) = place(kind) else {
+            continue;
+        };
+        let r = egui::Rect::from_center_size(center, vec2(button, button));
+        let is_hovered = ui.ctx().pointer_latest_pos().is_some_and(|p| r.contains(p));
+        if is_hovered {
+            hovered = Some(kind);
+        }
+        // ButtonEventFilter: 0.99 opacity under the pointer, else 0.7.
+        let alpha = if is_hovered { 252 } else { 178 };
+        egui::Image::from_bytes(uri, bytes)
+            .tint(egui::Color32::from_white_alpha(alpha))
+            .paint_at(&cover, r.shrink(4.0));
+        let pressed = is_hovered && ui.input(|i| i.pointer.primary_pressed());
+        let clicked = is_hovered && ui.input(|i| i.pointer.primary_released());
+        match kind {
+            OverlayButton::Move if pressed => action = Some(SplitAction::StartDrag(id)),
+            OverlayButton::Left if clicked => {
+                action = Some(SplitAction::Insert(id, Direction::Left))
+            }
+            OverlayButton::Right if clicked => {
+                action = Some(SplitAction::Insert(id, Direction::Right))
+            }
+            OverlayButton::Up if clicked => {
+                action = Some(SplitAction::Insert(id, Direction::Above))
+            }
+            OverlayButton::Down if clicked => {
+                action = Some(SplitAction::Insert(id, Direction::Below))
+            }
+            _ => {}
+        }
+    }
+    // paintEvent: the half the new split would take.
+    let half = match hovered {
+        Some(OverlayButton::Left) => Some(egui::Rect::from_min_size(
+            rect.min,
+            vec2(rect.width() / 2.0, rect.height()),
+        )),
+        Some(OverlayButton::Right) => Some(egui::Rect::from_min_size(
+            rect.center_top(),
+            vec2(rect.width() / 2.0, rect.height()),
+        )),
+        Some(OverlayButton::Up) => Some(egui::Rect::from_min_size(
+            rect.min,
+            vec2(rect.width(), rect.height() / 2.0),
+        )),
+        Some(OverlayButton::Down) => Some(egui::Rect::from_min_size(
+            rect.left_center(),
+            vec2(rect.width(), rect.height() / 2.0),
+        )),
+        _ => None,
+    };
+    if let Some(h) = half {
+        painter.rect_filled(h, 0.0, DROP_PREVIEW);
+        painter.rect_stroke(
+            h,
+            0.0,
+            egui::Stroke::new(1.0, DROP_PREVIEW_BORDER),
+            egui::StrokeKind::Inside,
+        );
+    }
+    if hovered == Some(OverlayButton::Move) {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Move);
+    } else if hovered.is_some() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    action
+}
+
+/// A split picked up by its header (`Split::drag`): out of its tab until
+/// it is dropped, or put back if the drop goes nowhere.
+struct SplitDrag {
+    split: Split,
+    /// The tab it came from, and that tab as it was, to put it back.
+    tab: usize,
+    original: SplitTree,
+}
+
+/// The Ctrl+Alt overlay buttons (`SplitOverlayButton`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OverlayButton {
+    Move,
+    Left,
+    Right,
+    Up,
+    Down,
 }
 
 pub struct ChatterinoApp {
@@ -133,6 +294,7 @@ pub struct ChatterinoApp {
     focused: Option<SplitId>,
     channel_dialog: Option<ChannelDialog>,
     dragging: Option<ResizeHandle>,
+    split_drag: Option<SplitDrag>,
     /// Every setting, saved in `settings.json` next to the layout.
     settings: Settings,
     /// `/accounts/current` as last applied; a change switches accounts
@@ -262,6 +424,7 @@ impl ChatterinoApp {
             focused: None,
             channel_dialog: None,
             dragging: None,
+            split_drag: None,
             settings,
             current_username,
             account_popup: false,
@@ -607,6 +770,7 @@ impl ChatterinoApp {
             .iter()
             .flat_map(|w| &w.tabs)
             .flat_map(|t| t.splits.splits())
+            .chain(self.split_drag.as_ref().map(|d| &d.split))
             .filter_map(|s| s.twitch_channel().map(|c| Channel::new(c).name))
             .collect();
         let mut i = 0;
@@ -629,6 +793,7 @@ impl ChatterinoApp {
             .iter()
             .flat_map(|w| &w.tabs)
             .flat_map(|t| t.splits.splits())
+            .chain(self.split_drag.as_ref().map(|d| &d.split))
             .map(|s| s.id)
             .collect();
         self.inputs.retain(|id, _| live.contains(id));
@@ -638,9 +803,17 @@ impl ChatterinoApp {
     /// `SplitContainer::appendNewSplit(true)`: a new empty split, with the
     /// channel picker open.
     fn append_new_split(&mut self, relative: Option<SplitId>) {
+        self.insert_new_split(relative.map(|id| (id, Direction::Right)));
+    }
+
+    /// `insertSplitRequested`: a new split next to another one (or added
+    /// to the tab), with the channel picker open.
+    fn insert_new_split(&mut self, relative: Option<(SplitId, Direction)>) {
         let id = self.ids.next_id();
+        let (relative, direction) =
+            relative.map_or((None, Direction::Right), |(r, d)| (Some(r), d));
         self.selected_tree()
-            .insert(Split::twitch(id, ""), relative, Direction::Right);
+            .insert(Split::twitch(id, ""), relative, direction);
         self.focused = Some(id);
         self.open_channel_dialog(id, "Open channel", true);
     }
@@ -891,6 +1064,7 @@ impl ChatterinoApp {
 
     /// The notebook's tab row, with the account button on the right.
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
+        let dragging_split = self.split_drag.is_some();
         let mut select = None;
         let mut close = None;
         let mut add = false;
@@ -919,7 +1093,9 @@ impl ChatterinoApp {
                     |ui| {
                         for (i, tab) in self.main_window().tabs.iter().enumerate() {
                             let response = ui.selectable_label(tab.selected, tab.title());
-                            if response.clicked() {
+                            // NotebookTab::dragEnterEvent: dragging a split
+                            // over a tab opens it.
+                            if response.clicked() || (dragging_split && response.contains_pointer()) {
                                 select = Some(i);
                             }
                             if response.middle_clicked() {
@@ -954,14 +1130,31 @@ impl ChatterinoApp {
     fn split_container(&mut self, ui: &mut egui::Ui) {
         let area = ui.available_rect_before_wrap();
         ui.allocate_rect(area, Sense::hover());
+        let to_egui = |r: Rect| egui::Rect::from_min_size(egui::pos2(r.x, r.y), vec2(r.w, r.h));
+        let core_area = Rect::new(area.min.x, area.min.y, area.width(), area.height());
+        let (pointer, released, escape) = ui.input(|i| {
+            (
+                i.pointer.latest_pos(),
+                i.pointer.primary_released()
+                    || (self.split_drag.is_some() && !i.pointer.primary_down()),
+                i.key_pressed(egui::Key::Escape),
+            )
+        });
+        // SHOW_ADD_SPLIT_REGIONS / SHOW_SPLIT_OVERLAY_MODIFIERS: Ctrl+Alt.
+        let ctrl_alt = ui.input(|i| i.modifiers.command && i.modifiers.alt && !i.modifiers.shift);
+        let dragging_split = self.split_drag.is_some();
         let tab = self.selected_tab_index();
         let tree = &mut self.layout.main_window_mut().tabs[tab].splits;
-        if tree.root.is_none() {
+        if tree.root.is_none() && !dragging_split {
             let response = ui.interact(area, ui.scope_id().with("empty-tab"), Sense::click());
             ui.painter().text(
                 area.center(),
                 Align2::CENTER_CENTER,
-                "Click to add a split",
+                if self.main_window().tabs.len() > 1 {
+                    "Click to add a split\n\nAfter adding hold <Ctrl+Alt> to move or split it."
+                } else {
+                    "Click to add a split"
+                },
                 FontId::proportional(14.0),
                 ui.visuals().weak_text_color(),
             );
@@ -970,23 +1163,25 @@ impl ChatterinoApp {
             }
             return;
         }
-        let placement = tree.layout(
-            Rect::new(area.min.x, area.min.y, area.width(), area.height()),
-            1.0,
-        );
+        // addSpacing: while a split is dragged or Ctrl+Alt is held.
+        let spacing = dragging_split || ctrl_alt;
+        let placement = tree.layout_with_spacing(core_area, 1.0, spacing);
+        let targets = if dragging_split {
+            tree.drop_targets(&placement, core_area)
+        } else {
+            Vec::new()
+        };
 
         let mut actions = Vec::new();
         for (id, r) in &placement.splits {
-            let rect = egui::Rect::from_min_size(egui::pos2(r.x, r.y), vec2(r.w, r.h));
-            if let Some(action) = self.split_ui(ui, *id, rect) {
+            if let Some(action) = self.split_ui(ui, *id, to_egui(*r)) {
                 actions.push(action);
             }
         }
 
         // Dividers (`ResizeHandle`).
         for (i, handle) in placement.handles.iter().enumerate() {
-            let r = handle.rect;
-            let rect = egui::Rect::from_min_size(egui::pos2(r.x, r.y), vec2(r.w, r.h));
+            let rect = to_egui(handle.rect);
             let response = ui.interact(rect, ui.scope_id().with(("handle", i)), Sense::drag());
             if response.hovered() || response.dragged() {
                 ui.ctx().set_cursor_icon(if handle.vertical {
@@ -1017,6 +1212,86 @@ impl ChatterinoApp {
             }
         }
 
+        let overlay = egui::Painter::new(
+            ui.ctx().clone(),
+            egui::LayerId::new(egui::Order::Foreground, ui.scope_id().with("split-overlay")),
+            area,
+        );
+
+        // SplitContainer::paintEvent: the "add split" strips, with a plus.
+        let mut add_at = None;
+        for (i, drop) in placement.drops.iter().enumerate() {
+            let rect = to_egui(drop.rect);
+            let hovered = pointer.is_some_and(|p| rect.contains(p));
+            let inner = rect.shrink(2.0);
+            if hovered {
+                overlay.rect_stroke(
+                    inner,
+                    0.0,
+                    egui::Stroke::new(1.0, DROP_PREVIEW_BORDER),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            let half = ((rect.width().min(rect.height()) - 12.0) / 2.0).max(0.0);
+            let c = inner.center();
+            let plus = egui::Stroke::new(1.0, egui::Color32::WHITE);
+            overlay.line_segment([c - vec2(half, 0.0), c + vec2(half, 0.0)], plus);
+            overlay.line_segment([c - vec2(0.0, half), c + vec2(0.0, half)], plus);
+            if !dragging_split
+                && ui
+                    .interact(rect, ui.scope_id().with(("add-split", i)), Sense::click())
+                    .clicked()
+            {
+                add_at = Some((drop.node.clone(), drop.direction));
+            }
+        }
+
+        // SplitOverlay: Ctrl+Alt over a split shows move and split buttons.
+        if ctrl_alt
+            && !dragging_split
+            && let Some(p) = pointer
+            && let Some((id, r)) = placement
+                .splits
+                .iter()
+                .find(|(_, r)| to_egui(*r).contains(p))
+            && let Some(action) = split_overlay(ui, &overlay, *id, to_egui(*r))
+        {
+            actions.push(action);
+        }
+
+        // DropOverlay: where the dragged split would land.
+        if dragging_split {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            let target = pointer
+                .filter(|p| area.contains(*p))
+                .and_then(|p| targets.iter().find(|t| t.rect.contains(p.x, p.y)));
+            if let Some(t) = target {
+                let rect = to_egui(t.rect);
+                overlay.rect_filled(rect, 0.0, DROP_PREVIEW);
+                overlay.rect_stroke(
+                    rect,
+                    0.0,
+                    egui::Stroke::new(1.0, DROP_PREVIEW_BORDER),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            if escape {
+                self.cancel_split_drag();
+            } else if released {
+                match target.cloned() {
+                    Some(t) => self.drop_split(t.node.as_deref(), t.direction),
+                    None => self.cancel_split_drag(),
+                }
+            }
+        }
+
+        if let Some((node, direction)) = add_at {
+            let id = self.ids.next_id();
+            self.selected_tree()
+                .insert_at(Split::twitch(id, ""), node.as_deref(), direction);
+            self.focused = Some(id);
+            self.open_channel_dialog(id, "Open channel", true);
+        }
         for action in actions {
             match action {
                 SplitAction::Close(id) => self.close_split(id),
@@ -1024,8 +1299,47 @@ impl ChatterinoApp {
                     self.open_channel_dialog(id, "Change channel", false)
                 }
                 SplitAction::AddSibling(id) => self.append_new_split(Some(id)),
+                SplitAction::Insert(id, direction) => self.insert_new_split(Some((id, direction))),
+                SplitAction::StartDrag(id) => self.start_split_drag(id),
                 SplitAction::Chat(id, chat) => self.chat_action(id, chat),
             }
+        }
+    }
+
+    /// `Split::drag`: takes the split out of its tab until it is dropped.
+    fn start_split_drag(&mut self, id: SplitId) {
+        if self.split_drag.is_some() {
+            return;
+        }
+        let tab = self.selected_tab_index();
+        let tree = &mut self.layout.main_window_mut().tabs[tab].splits;
+        let original = tree.clone();
+        if let Some(split) = tree.remove(id) {
+            self.split_drag = Some(SplitDrag {
+                split,
+                tab,
+                original,
+            });
+        }
+    }
+
+    /// `DropOverlay::dropEvent`: into the selected tab.
+    fn drop_split(&mut self, node: Option<&[usize]>, direction: Direction) {
+        let Some(drag) = self.split_drag.take() else {
+            return;
+        };
+        let id = drag.split.id;
+        self.selected_tree().insert_at(drag.split, node, direction);
+        self.focused = Some(id);
+    }
+
+    /// Dropped nowhere: back where it was.
+    fn cancel_split_drag(&mut self) {
+        let Some(drag) = self.split_drag.take() else {
+            return;
+        };
+        if let Some(tab) = self.layout.main_window_mut().tabs.get_mut(drag.tab) {
+            tab.splits = drag.original;
         }
     }
 
@@ -1096,13 +1410,25 @@ impl ChatterinoApp {
             FontId::proportional(13.0),
             ui.visuals().strong_text_color(),
         );
+        let title_response = ui.interact(
+            header,
+            ui.scope_id().with(("split-title", id)),
+            egui::Sense::click_and_drag(),
+        );
+        // SplitHeader::mouseMoveEvent: dragging the header more than 15px
+        // picks the split up. A double click changes the channel.
+        if title_response.dragged_by(egui::PointerButton::Primary)
+            && let (Some(from), Some(to)) =
+                ui.input(|i| (i.pointer.press_origin(), i.pointer.latest_pos()))
+            && from.distance(to) > 15.0
+        {
+            action = Some(SplitAction::StartDrag(id));
+        }
+        if title_response.double_clicked() {
+            action = Some(SplitAction::ChangeChannel(id));
+        }
         if !tooltip.is_empty() {
-            ui.interact(
-                header,
-                ui.scope_id().with(("split-title", id)),
-                egui::Sense::hover(),
-            )
-            .on_hover_text(&tooltip);
+            title_response.on_hover_text(&tooltip);
         }
         let mut header_ui = ui.new_child(
             egui::UiBuilder::new()
@@ -1234,6 +1560,10 @@ impl ChatterinoApp {
         let Some(path) = &self.layout_path else {
             return;
         };
+        // A dragged split isn't in any tab until it is dropped.
+        if self.split_drag.is_some() {
+            return;
+        }
         let json = self.layout.to_json();
         if json == self.saved_layout {
             return;

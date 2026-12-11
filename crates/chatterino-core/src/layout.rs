@@ -118,11 +118,29 @@ pub struct ResizeHandle {
     pub span: Rect,
 }
 
+/// A place a dragged split can be dropped (`SplitContainer::DropRect`):
+/// next to the node at `node` (a path; `None` is the whole tab).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DropTarget {
+    pub rect: Rect,
+    pub node: Option<Vec<usize>>,
+    pub direction: Direction,
+}
+
+impl Rect {
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+}
+
 /// Where every split and divider goes.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Placement {
     pub splits: Vec<(SplitId, Rect)>,
     pub handles: Vec<ResizeHandle>,
+    /// The "add split" strips along each container's edges, only laid out
+    /// while a split is dragged or Ctrl+Alt is held (`addSpacing`).
+    pub drops: Vec<DropTarget>,
 }
 
 /// The splits of one tab (`SplitContainer`). `None` is an empty tab.
@@ -203,8 +221,15 @@ impl SplitTree {
     /// `SplitContainer::insertSplit`: next to `relative` if given,
     /// otherwise added to the whole tab (`appendNewSplit`).
     pub fn insert(&mut self, split: Split, relative: Option<SplitId>, direction: Direction) {
-        let path = match relative.and_then(|id| self.find(id)) {
-            Some(path) => path,
+        let path = relative.and_then(|id| self.find(id));
+        self.insert_at(split, path.as_deref(), direction);
+    }
+
+    /// `insertSplit` with a `Position`: next to the node at `node` (a
+    /// split or a container), or added to the whole tab for `None`.
+    pub fn insert_at(&mut self, split: Split, node: Option<&[usize]>, direction: Direction) {
+        let path = match node.filter(|p| self.node_mut(p).is_some()) {
+            Some(path) => path.to_vec(),
             None => {
                 match &mut self.root {
                     None => self.root = Some(Node::Split(split)),
@@ -269,11 +294,61 @@ impl SplitTree {
     /// also normalizes the flex values it walks over, so they are saved
     /// the same way.
     pub fn layout(&mut self, area: Rect, scale: f32) -> Placement {
+        self.layout_with_spacing(area, scale, false)
+    }
+
+    /// Like [`SplitTree::layout`]; with `spacing` (dragging a split, or
+    /// Ctrl+Alt held) each container leaves strips along its edges to drop
+    /// or add a split there.
+    pub fn layout_with_spacing(&mut self, area: Rect, scale: f32, spacing: bool) -> Placement {
         let mut placement = Placement::default();
         if let Some(root) = &mut self.root {
-            layout_node(root, area, scale, &mut Vec::new(), &mut placement);
+            layout_node(root, area, scale, spacing, &mut Vec::new(), &mut placement);
         }
         placement
+    }
+
+    /// Every place a dragged split can go (`DropOverlay::setRects`): the
+    /// edge strips first, then the left and right thirds and the top and
+    /// bottom halves of each split. The first one under the pointer wins.
+    pub fn drop_targets(&self, placement: &Placement, area: Rect) -> Vec<DropTarget> {
+        let mut targets = placement.drops.clone();
+        for (id, g) in &placement.splits {
+            let Some(path) = self.find(*id) else {
+                continue;
+            };
+            let node = Some(path);
+            let third = g.w / 3.0;
+            let half = g.h / 2.0;
+            targets.push(DropTarget {
+                rect: Rect::new(g.x, g.y, third, g.h),
+                node: node.clone(),
+                direction: Direction::Left,
+            });
+            targets.push(DropTarget {
+                rect: Rect::new(g.x + g.w - third, g.y, third, g.h),
+                node: node.clone(),
+                direction: Direction::Right,
+            });
+            targets.push(DropTarget {
+                rect: Rect::new(g.x, g.y, g.w, half),
+                node: node.clone(),
+                direction: Direction::Above,
+            });
+            targets.push(DropTarget {
+                rect: Rect::new(g.x, g.y + g.h - half, g.w, half),
+                node,
+                direction: Direction::Below,
+            });
+        }
+        if self.root.is_none() {
+            targets.push(DropTarget {
+                rect: area,
+                node: None,
+                direction: Direction::Below,
+            });
+        }
+        targets
     }
 
     /// `ResizeHandle::mouseMoveEvent`: moves the divider before the node at
@@ -354,6 +429,7 @@ fn layout_node(
     node: &mut Node,
     rect: Rect,
     scale: f32,
+    spacing: bool,
     path: &mut Vec<usize>,
     out: &mut Placement,
 ) {
@@ -370,6 +446,40 @@ fn layout_node(
     };
     let vertical = c.vertical;
     let min_size = 48.0 * scale;
+    // addSpacing: drop strips along the two edges across the stacking
+    // direction, and the children get what is left.
+    let mut rect = rect;
+    if spacing {
+        let node = Some(path.clone());
+        let offset = (rect.size(!vertical) * 0.1).min(24.0 * scale);
+        if vertical {
+            out.drops.push(DropTarget {
+                rect: Rect::new(rect.x, rect.y, offset, rect.h),
+                node: node.clone(),
+                direction: Direction::Left,
+            });
+            out.drops.push(DropTarget {
+                rect: Rect::new(rect.x + rect.w - offset, rect.y, offset, rect.h),
+                node,
+                direction: Direction::Right,
+            });
+            rect.x += offset;
+            rect.w -= 2.0 * offset;
+        } else {
+            out.drops.push(DropTarget {
+                rect: Rect::new(rect.x, rect.y, rect.w, offset),
+                node: node.clone(),
+                direction: Direction::Above,
+            });
+            out.drops.push(DropTarget {
+                rect: Rect::new(rect.x, rect.y + rect.h - offset, rect.w, offset),
+                node,
+                direction: Direction::Below,
+            });
+            rect.y += offset;
+            rect.h -= 2.0 * offset;
+        }
+    }
     let flex_of = |n: &Node| -> f64 {
         let f = match (n, vertical) {
             (Node::Split(s), true) => s.flex_v,
@@ -422,7 +532,7 @@ fn layout_node(
                 span,
             });
         }
-        layout_node(child, child_rect, scale, path, out);
+        layout_node(child, child_rect, scale, spacing, path, out);
         path.pop();
         // Normalize flex so the children's flex adds up to their count.
         let normalized = flex_of(child) / total_flex * count as f64;
@@ -894,5 +1004,75 @@ mod tests {
         assert!(WindowLayout::parse("[]", &mut Ids::default()).is_err());
         assert!(WindowLayout::parse("{}", &mut Ids::default()).is_err());
         assert!(WindowLayout::parse("nope", &mut Ids::default()).is_err());
+    }
+
+    fn target_at(targets: &[DropTarget], x: f32, y: f32) -> &DropTarget {
+        targets
+            .iter()
+            .find(|t| t.rect.contains(x, y))
+            .expect("a target")
+    }
+
+    #[test]
+    fn spacing_adds_edge_strips_and_shrinks_children() {
+        let mut ids = Ids::default();
+        let mut t = tree(&mut ids, &["a", "b"]);
+        let area = Rect::new(0.0, 0.0, 400.0, 300.0);
+        let plain = t.layout(area, 1.0);
+        assert!(plain.drops.is_empty());
+        let spaced = t.layout_with_spacing(area, 1.0, true);
+        // A row: strips above and below, 10% of the height capped at 24.
+        assert_eq!(spaced.drops.len(), 2);
+        assert_eq!(spaced.drops[0].rect, Rect::new(0.0, 0.0, 400.0, 24.0));
+        assert_eq!(spaced.drops[0].direction, Direction::Above);
+        assert_eq!(spaced.drops[1].direction, Direction::Below);
+        assert_eq!(spaced.splits[0].1.y, 25.0);
+    }
+
+    #[test]
+    fn dropping_moves_a_split_where_the_pointer_is() {
+        let mut ids = Ids::default();
+        let mut t = tree(&mut ids, &["a", "b", "c"]);
+        let c = t.splits()[2].id;
+        let area = Rect::new(0.0, 0.0, 600.0, 300.0);
+        // Drag "c" away, then drop it on the bottom half of "a".
+        let original = t.clone();
+        let dragged = t.remove(c).unwrap();
+        let placement = t.layout_with_spacing(area, 1.0, true);
+        let targets = t.drop_targets(&placement, area);
+        let target = target_at(&targets, 150.0, 250.0).clone();
+        assert_eq!(target.direction, Direction::Below);
+        t.insert_at(dragged, target.node.as_deref(), target.direction);
+        assert_eq!(channels(t.root.as_ref().unwrap()), "h(v(a c) b)");
+        // The left third of "a" puts it before.
+        let mut t = original.clone();
+        let dragged = t.remove(c).unwrap();
+        let placement = t.layout_with_spacing(area, 1.0, true);
+        let targets = t.drop_targets(&placement, area);
+        let target = target_at(&targets, 40.0, 150.0).clone();
+        assert_eq!(target.direction, Direction::Left);
+        t.insert_at(dragged, target.node.as_deref(), target.direction);
+        assert_eq!(channels(t.root.as_ref().unwrap()), "h(c a b)");
+        // The strip along the top of the row wraps the whole row.
+        let mut t = original;
+        let dragged = t.remove(c).unwrap();
+        let placement = t.layout_with_spacing(area, 1.0, true);
+        let targets = t.drop_targets(&placement, area);
+        let target = target_at(&targets, 300.0, 5.0).clone();
+        assert_eq!(
+            (target.node.as_deref(), target.direction),
+            (Some(&[][..]), Direction::Above)
+        );
+        t.insert_at(dragged, target.node.as_deref(), target.direction);
+        assert_eq!(channels(t.root.as_ref().unwrap()), "v(c h(a b))");
+    }
+
+    #[test]
+    fn an_empty_tab_is_one_target() {
+        let t = SplitTree::default();
+        let area = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let targets = t.drop_targets(&Placement::default(), area);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].node, None);
     }
 }
