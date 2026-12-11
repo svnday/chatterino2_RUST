@@ -64,8 +64,12 @@ impl Message {
             time,
             sender_login: Some(m.sender_login.clone()),
             display_name: m.display_name.clone(),
-            name_color: color::readable_on_dark(
-                base.unwrap_or_else(|| color::default_for(&m.sender_login)),
+            // MessageBuilder::parseUsernameColor, with colorizeNicknames on
+            // (its default); the theme adjusts it as text is drawn.
+            name_color: color::normalize(
+                base.or_else(|| m.sender_id.as_deref().map(color::random_color))
+                    .unwrap_or(color::DEFAULT_NAME_COLOR),
+                false,
             ),
             badges: m.badges.clone(),
             emotes: m.emotes.clone(),

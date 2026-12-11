@@ -19,6 +19,9 @@ use eframe::egui::{self, Color32, FontId, Galley, Pos2, Rect, Sense, Vec2, pos2,
 use crate::emotes::Badges;
 use crate::images::ImageStore;
 
+/// The `timestampFormat` setting's default, Qt `h:mm`: 24-hour, no leading
+/// zero on the hour.
+const TIMESTAMP_FORMAT: &str = "%-H:%M";
 const TEXT_SIZE: f32 = 13.0;
 const MARGIN_X: f32 = 8.0;
 const MARGIN_Y: f32 = 4.0;
@@ -63,26 +66,33 @@ struct Layout {
 /// Per-channel layout caches.
 #[derive(Default)]
 pub struct ChatView {
-    channels: HashMap<String, HashMap<u64, Layout>>,
+    /// Laid-out messages by split, then by message seq.
+    splits: HashMap<u64, HashMap<u64, Layout>>,
 }
 
 impl ChatView {
+    /// Forgets the layouts of splits that were closed.
+    pub fn retain(&mut self, splits: &std::collections::HashSet<u64>) {
+        self.splits.retain(|id, _| splits.contains(id));
+    }
+
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
+        split: u64,
         channel: &Channel,
         images: &mut ImageStore,
         badges: &Badges,
         badge_generation: u64,
     ) {
-        let cache = self.channels.entry(channel.name.clone()).or_default();
+        let cache = self.splits.entry(split).or_default();
         // Forget messages that scrolled out of the history.
         if let Some(first) = channel.messages.front() {
             cache.retain(|seq, _| *seq >= first.seq);
         }
 
         egui::ScrollArea::vertical()
-            .id_salt(&channel.name)
+            .id_salt(("chat", split))
             .auto_shrink(false)
             .stick_to_bottom(true)
             .show_viewport(ui, |ui, viewport| {
@@ -349,7 +359,7 @@ impl LayoutCtx<'_> {
         let dim = msg.disabled;
         let text_color = if dim { DISABLED_COLOR } else { TEXT_COLOR };
 
-        let time = msg.time.format("%H:%M").to_string();
+        let time = msg.time.format(TIMESTAMP_FORMAT).to_string();
         self.text(&mut lines, &time, TIMESTAMP_COLOR, true);
 
         if msg.kind == MessageKind::System {
