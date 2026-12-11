@@ -1,0 +1,73 @@
+//! Build information for the About page (`common/Version.cpp`,
+//! `cmake/GIT.cmake`) and the contributor avatars it shows.
+
+use std::path::Path;
+use std::process::Command;
+use std::{env, fs};
+
+fn git(args: &[&str]) -> Option<std::process::Output> {
+    Command::new("git").args(args).output().ok()
+}
+
+fn main() {
+    // GIT_HASH: overridable with the GIT_HASH environment variable, like
+    // cmake/GIT.cmake; "GIT-REPOSITORY-NOT-FOUND" without git.
+    println!("cargo:rerun-if-env-changed=GIT_HASH");
+    let hash = env::var("GIT_HASH")
+        .ok()
+        .filter(|h| !h.is_empty())
+        .or_else(|| {
+            git(&["rev-parse", "--short", "HEAD"])
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        });
+    let modified = hash.is_some()
+        && git(&["diff", "--quiet", "HEAD", "--", "."]).is_some_and(|o| o.status.code() == Some(1));
+    println!(
+        "cargo:rustc-env=CHATTERINO_GIT_HASH={}",
+        hash.unwrap_or_else(|| "GIT-REPOSITORY-NOT-FOUND".to_owned())
+    );
+    println!(
+        "cargo:rustc-env=CHATTERINO_GIT_MODIFIED={}",
+        u8::from(modified)
+    );
+    if Path::new("../../.git/HEAD").exists() {
+        println!("cargo:rerun-if-changed=../../.git/HEAD");
+        println!("cargo:rerun-if-changed=../../.git/index");
+    }
+
+    // The compiler, for the build tags ("built with rustc 1.x").
+    let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
+    let rustc_version = Command::new(rustc)
+        .arg("--version")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .unwrap_or_default();
+    println!("cargo:rustc-env=CHATTERINO_RUSTC_VERSION={rustc_version}");
+
+    // `:/avatars/<file>` resources, embedded like Qt's resource system.
+    let dir = Path::new("../../resources/avatars");
+    println!("cargo:rerun-if-changed={}", dir.display());
+    let mut files: Vec<String> = fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    files.sort();
+    let manifest = env::var("CARGO_MANIFEST_DIR").expect("set by cargo");
+    let mut code = String::from("pub static AVATARS: &[(&str, &[u8])] = &[\n");
+    for f in files {
+        let path = Path::new(&manifest).join(dir).join(&f);
+        code.push_str(&format!(
+            "    ({f:?}, include_bytes!({:?})),\n",
+            path.display().to_string()
+        ));
+    }
+    code.push_str("];\n");
+    let out = Path::new(&env::var("OUT_DIR").expect("set by cargo")).join("avatars.rs");
+    fs::write(out, code).expect("write avatars.rs");
+}

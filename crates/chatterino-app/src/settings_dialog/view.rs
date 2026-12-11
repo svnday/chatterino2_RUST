@@ -327,6 +327,8 @@ pub enum Item {
 /// App state the pages show but don't own.
 #[derive(Default)]
 pub struct PageContext {
+    /// `Paths::settingsDirectory`, shown on the About page.
+    pub settings_dir: Option<std::path::PathBuf>,
     pub app_data_dir: Option<std::path::PathBuf>,
     pub cache_dir: Option<std::path::PathBuf>,
     /// The chat font's current family and size, for the font row.
@@ -361,7 +363,6 @@ impl Layout {
 }
 
 /// Strips `<a href="url">text</a>` tags, keeping the text.
-#[cfg(test)]
 pub fn plain_text(rich: &str) -> String {
     rich_segments(rich)
         .into_iter()

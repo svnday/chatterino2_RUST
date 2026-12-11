@@ -7,6 +7,7 @@
 //! setting; Cancel restores the snapshot, Ok saves `settings.json`. Closing
 //! the window keeps the changes without saving, like the C++ dialog.
 
+pub mod about;
 pub mod external_tools;
 pub mod general;
 pub mod nicknames;
@@ -172,6 +173,7 @@ pub struct SettingsDialog {
     confirm_import: Option<serde_json::Map<String, serde_json::Value>>,
     external: Vec<view::Item>,
     external_view: PageView,
+    about: about::AboutPage,
 }
 
 impl Default for SettingsDialog {
@@ -192,6 +194,7 @@ impl Default for SettingsDialog {
             confirm_import: None,
             external: external_tools::layout(),
             external_view: PageView::default(),
+            about: about::AboutPage::default(),
         }
     }
 }
@@ -317,6 +320,7 @@ impl SettingsDialog {
                         view::filter(&self.external, &query).any || query.is_empty()
                     }
                     Tab::Nicknames => nicknames::filter(settings, &query),
+                    Tab::About => about::filter(&query),
                     _ => false,
                 };
                 page_matches || contains_ci(t.name, &query)
@@ -409,6 +413,7 @@ impl SettingsDialog {
                     );
                     pending.extend(actions);
                 }
+                Tab::About => self.about.show(ui, page_ctx),
                 Tab::Nicknames => {
                     nicknames::show(ui, &mut self.nicknames_table, settings, &query);
                 }

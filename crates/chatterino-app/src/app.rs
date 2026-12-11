@@ -1079,6 +1079,7 @@ impl eframe::App for ChatterinoApp {
             self.open_settings(Preference::None);
         }
         let page_ctx = PageContext {
+            settings_dir: settings_dir(),
             app_data_dir: settings_dir().and_then(|d| d.parent().map(PathBuf::from)),
             cache_dir: settings_dir().and_then(|d| d.parent().map(|p| p.join("Cache"))),
             font_label: format!(
