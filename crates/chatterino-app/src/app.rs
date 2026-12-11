@@ -1,6 +1,8 @@
 use std::sync::mpsc::{Receiver, channel};
+use std::time::Instant;
 
-use chatterino_core::{ChatState, Message, color};
+use chatterino_core::send::{SendLimiter, SendRefused, prepare_message};
+use chatterino_core::{ChatState, Message};
 use chatterino_twitch::{ClientConfig, ClientEvent, Credentials, RoomState, TwitchClient};
 use eframe::egui;
 use tokio::runtime::Handle;
@@ -9,6 +11,9 @@ use crate::accounts::{self, Account};
 use crate::chat_view;
 
 const TABS_KEY: &str = "tabs";
+/// Chatterino's `/behaviour/allowDuplicateMessages` setting, default on.
+/// Becomes a real setting with the settings store.
+const ALLOW_DUPLICATE_MESSAGES: bool = true;
 
 /// What we save between launches. The token itself is in the keychain.
 #[derive(serde::Serialize, serde::Deserialize, Default)]
@@ -55,6 +60,7 @@ pub struct ChatterinoApp {
     new_channel: String,
     input: String,
     login: LoginDialog,
+    limiter: SendLimiter,
 }
 
 impl ChatterinoApp {
@@ -87,6 +93,7 @@ impl ChatterinoApp {
             new_channel: String::new(),
             input: String::new(),
             login: LoginDialog::default(),
+            limiter: SendLimiter::default(),
         };
         for channel in &saved.channels {
             app.open_channel(channel);
@@ -342,29 +349,42 @@ impl ChatterinoApp {
             .min(self.state.channels.len().saturating_sub(1));
     }
 
+    /// Ported from `TwitchChannel::sendMessage` and
+    /// `TwitchIrcServer::onMessageSendRequested`. Our message shows up when
+    /// Twitch delivers it on the read connection, with our real badges.
     fn send_input(&mut self) {
-        let text = self.input.trim().to_owned();
         let Some(channel) = self.state.channels.get_mut(self.selected) else {
             return;
         };
+        let Some(login) = self.account.as_ref().map(|a| &a.login) else {
+            if !self.input.trim().is_empty() {
+                channel.push(Message::system(
+                    "You need to log in to send messages. Use \"Log in\" at the top right.",
+                ));
+            }
+            return;
+        };
+        let high_rate_limit = channel.has_high_rate_limit(login);
+        let text = prepare_message(
+            &self.input,
+            &channel.last_sent_message,
+            high_rate_limit,
+            ALLOW_DUPLICATE_MESSAGES,
+        );
         if text.is_empty() {
             return;
         }
-        let Some(login) = self.account.as_ref().map(|a| &a.login) else {
-            channel.push(Message::system(
-                "You are not logged in. Use \"Log in\" at the top right to chat.",
-            ));
-            return;
-        };
+        match self.limiter.check(high_rate_limit, Instant::now()) {
+            Ok(()) => {}
+            Err(SendRefused::Show(warning)) => {
+                channel.push(Message::system(warning));
+                return;
+            }
+            Err(SendRefused::Quiet) => return,
+        }
         match self.client.send_message(&channel.name, &text) {
             Ok(()) => {
-                // Twitch doesn't echo our own messages back, so show it locally.
-                let mut echo = Message::system(&text);
-                echo.kind = chatterino_core::MessageKind::Chat;
-                echo.sender_login = Some(login.clone());
-                echo.display_name.clone_from(login);
-                echo.name_color = color::readable_on_dark(color::default_for(login));
-                channel.push(echo);
+                channel.last_sent_message = text;
                 self.input.clear();
             }
             Err(err) => channel.push(Message::system(&format!("Could not send: {err}"))),
