@@ -1,0 +1,654 @@
+//! The "Chatterino Settings" window, ported from
+//! `widgets/dialogs/SettingsDialog.cpp` and
+//! `widgets/helper/SettingsDialogTab.cpp`.
+//!
+//! A search box on top, the page tabs on the left, the selected page on the
+//! right, Ok and Cancel at the bottom. Opening the dialog snapshots every
+//! setting; Cancel restores the snapshot, Ok saves `settings.json`. Closing
+//! the window keeps the changes without saving, like the C++ dialog.
+
+pub mod general;
+pub mod view;
+
+use std::path::Path;
+
+use chatterino_settings::{Settings, keys};
+use eframe::egui;
+
+use view::{Action, Item, PageContext, PageView};
+
+/// `SettingsTabId` plus the tabs that have no id in C++.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tab {
+    General,
+    Accounts,
+    Nicknames,
+    Commands,
+    Highlights,
+    Ignores,
+    Filters,
+    Hotkeys,
+    Moderation,
+    LiveNotifications,
+    ExternalTools,
+    Plugins,
+    About,
+}
+
+/// `SettingsDialogPreference`: which page to open on. The other
+/// variants are used once the pages that open them (user popup, streamer
+/// mode toggle, account switcher) are ported.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Preference {
+    #[default]
+    None,
+    StreamerMode,
+    Accounts,
+    ModerationActions,
+    Highlights,
+    About,
+}
+
+struct TabEntry {
+    tab: Tab,
+    name: &'static str,
+    icon: egui::ImageSource<'static>,
+    /// Space above the tab (`addSpacing(16)`), or pinned to the bottom.
+    gap: Gap,
+}
+
+#[derive(PartialEq, Eq)]
+enum Gap {
+    None,
+    Section,
+    Bottom,
+}
+
+macro_rules! icon {
+    ($name:literal) => {
+        egui::include_image!(concat!("../../../../resources/settings/", $name))
+    };
+}
+
+/// `SettingsDialog::addTabs`, in the same order and sections.
+fn tabs() -> Vec<TabEntry> {
+    let t = |tab, name, icon, gap| TabEntry {
+        tab,
+        name,
+        icon,
+        gap,
+    };
+    let mut tabs = vec![
+        t(Tab::General, "General", icon!("about.svg"), Gap::None),
+        t(
+            Tab::Accounts,
+            "Accounts",
+            icon!("accounts.svg"),
+            Gap::Section,
+        ),
+        t(
+            Tab::Nicknames,
+            "Nicknames",
+            icon!("accounts.svg"),
+            Gap::None,
+        ),
+        t(
+            Tab::Commands,
+            "Commands",
+            icon!("commands.svg"),
+            Gap::Section,
+        ),
+        t(
+            Tab::Highlights,
+            "Highlights",
+            icon!("notifications.svg"),
+            Gap::None,
+        ),
+        t(Tab::Ignores, "Ignores", icon!("ignore.svg"), Gap::None),
+        t(Tab::Filters, "Filters", icon!("filters.svg"), Gap::None),
+        t(Tab::Hotkeys, "Hotkeys", icon!("keybinds.svg"), Gap::Section),
+        t(
+            Tab::Moderation,
+            "Moderation",
+            icon!("moderation.svg"),
+            Gap::None,
+        ),
+        t(
+            Tab::LiveNotifications,
+            "Live Notifications",
+            icon!("notification2.svg"),
+            Gap::None,
+        ),
+        t(
+            Tab::ExternalTools,
+            "External tools",
+            icon!("externaltools.svg"),
+            Gap::None,
+        ),
+        t(Tab::Plugins, "Plugins", icon!("plugins.svg"), Gap::None),
+    ];
+    tabs.push(t(Tab::About, "About", icon!("about.svg"), Gap::Bottom));
+    tabs
+}
+
+/// What happened when the dialog closed this frame.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Closed {
+    Ok,
+    Cancel,
+    /// Closed with the window's close button: changes stay, unsaved.
+    Window,
+}
+
+#[derive(Default)]
+struct FontDialog {
+    open: bool,
+    family: String,
+    size: i32,
+    weight: i32,
+}
+
+pub struct SettingsDialog {
+    open: bool,
+    tabs: Vec<TabEntry>,
+    selected: Tab,
+    last_selected_by_user: Option<Tab>,
+    search: String,
+    focus_search: bool,
+    /// Built when the General page is first shown (`std::function` lazy
+    /// pages in C++).
+    general: Option<Vec<Item>>,
+    general_view: PageView,
+    confirm_clear_cache: bool,
+    font: FontDialog,
+    error: Option<String>,
+}
+
+impl Default for SettingsDialog {
+    fn default() -> Self {
+        Self {
+            open: false,
+            tabs: tabs(),
+            selected: Tab::General,
+            last_selected_by_user: None,
+            search: String::new(),
+            focus_search: false,
+            general: None,
+            general_view: PageView::default(),
+            confirm_clear_cache: false,
+            font: FontDialog::default(),
+            error: None,
+        }
+    }
+}
+
+impl SettingsDialog {
+    #[cfg(test)]
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// `SettingsDialog::showDialog`: snapshots the settings (so Cancel can
+    /// undo), picks the preferred page and clears the search.
+    pub fn show_dialog(&mut self, settings: &mut Settings, preference: Preference) {
+        settings.save_snapshot();
+        self.open = true;
+        self.search.clear();
+        match preference {
+            Preference::Accounts => self.selected = Tab::Accounts,
+            Preference::Highlights => self.selected = Tab::Highlights,
+            Preference::ModerationActions => self.selected = Tab::Moderation,
+            Preference::StreamerMode => {
+                self.selected = Tab::General;
+                self.search = "Streamer Mode".to_owned();
+            }
+            Preference::About => self.selected = Tab::About,
+            Preference::None => {}
+        }
+    }
+
+    /// Draws the dialog in its own window. Returns how it was closed, if it
+    /// closed this frame.
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        settings: &mut Settings,
+        page_ctx: &PageContext,
+    ) -> Option<Closed> {
+        if !self.open {
+            return None;
+        }
+        let mut closed = None;
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("chatterino.settings"),
+            egui::ViewportBuilder::default()
+                .with_title("Chatterino Settings")
+                .with_inner_size([915.0, 600.0])
+                .with_min_inner_size([500.0, 300.0]),
+            |ctx, class| {
+                if class == egui::ViewportClass::EmbeddedWindow {
+                    // Backends without multiple windows: an inner window.
+                    egui::Window::new("Chatterino Settings")
+                        .default_size([915.0, 600.0])
+                        .collapsible(false)
+                        .show(ctx, |ui| closed = self.contents(ui, settings, page_ctx));
+                } else {
+                    egui::CentralPanel::default()
+                        .frame(
+                            egui::Frame::central_panel(ctx.style())
+                                .fill(egui::Color32::from_gray(0x22)),
+                        )
+                        .show(ctx, |ui| closed = self.contents(ui, settings, page_ctx));
+                    if ctx.input(|i| i.viewport().close_requested()) {
+                        closed = Some(Closed::Window);
+                    }
+                }
+            },
+        );
+        if let Some(how) = &closed {
+            self.close(settings, how);
+        }
+        closed
+    }
+
+    /// `onOkClicked` / `onCancelClicked`.
+    fn close(&mut self, settings: &mut Settings, how: &Closed) {
+        match how {
+            Closed::Ok => {
+                settings.save();
+            }
+            Closed::Cancel => settings.restore_snapshot(),
+            Closed::Window => {}
+        }
+        self.open = false;
+        self.font.open = false;
+        self.confirm_clear_cache = false;
+    }
+
+    fn contents(
+        &mut self,
+        ui: &mut egui::Ui,
+        settings: &mut Settings,
+        page_ctx: &PageContext,
+    ) -> Option<Closed> {
+        let mut closed = None;
+
+        // Ctrl+F: the PopupWindow "search" hotkey.
+        if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::F)) {
+            self.focus_search = true;
+        }
+
+        // TOP: the search box.
+        let r = ui.add(
+            egui::TextEdit::singleline(&mut self.search)
+                .hint_text("Find in settings... (Ctrl+F)")
+                .desired_width(f32::INFINITY),
+        );
+        if self.focus_search {
+            r.request_focus();
+            self.focus_search = false;
+        }
+        ui.add_space(12.0);
+
+        let general = self.general.take().unwrap_or_else(general::layout);
+        let query = self.search.clone();
+        // `filterElements`: a tab stays if its page matches or its name does.
+        let visible: Vec<bool> = self
+            .tabs
+            .iter()
+            .map(|t| {
+                let page_matches = match t.tab {
+                    Tab::General => view::filter(&general, &query).any || query.is_empty(),
+                    _ => false,
+                };
+                page_matches || contains_ci(t.name, &query)
+            })
+            .collect();
+        // Find the next visible page.
+        let is_visible = |tab: Tab, tabs: &[TabEntry]| {
+            tabs.iter().zip(&visible).any(|(t, v)| t.tab == tab && *v)
+        };
+        if let Some(last) = self.last_selected_by_user
+            && is_visible(last, &self.tabs)
+        {
+            self.selected = last;
+        } else if !is_visible(self.selected, &self.tabs)
+            && let Some(first) = self.tabs.iter().zip(&visible).find(|(_, v)| **v)
+        {
+            self.selected = first.0.tab;
+        }
+
+        // BOTTOM: Ok / Cancel.
+        egui::Panel::bottom("settings-buttons")
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 8)))
+            .show(ui, |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Cancel").clicked() {
+                        closed = Some(Closed::Cancel);
+                    }
+                    if ui.button("Ok").clicked() {
+                        closed = Some(Closed::Ok);
+                    }
+                });
+            });
+
+        // LEFT: tabs.
+        egui::Panel::left("settings-tabs")
+            .exact_size(150.0)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| {
+                ui.add_space(20.0);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let mut show_space = false;
+                for (entry, shown) in self.tabs.iter().zip(&visible) {
+                    if entry.gap == Gap::Bottom {
+                        let rest = ui.available_height() - 30.0 - 20.0;
+                        if rest > 0.0 {
+                            ui.add_space(rest);
+                        }
+                    } else if entry.gap == Gap::Section && show_space {
+                        // Gaps between sections only where both sides show.
+                        ui.add_space(16.0);
+                        show_space = false;
+                    }
+                    if !*shown {
+                        continue;
+                    }
+                    show_space = true;
+                    if tab_button(ui, entry, self.selected == entry.tab) {
+                        self.selected = entry.tab;
+                        self.last_selected_by_user = Some(entry.tab);
+                    }
+                }
+            });
+
+        // RIGHT: the page.
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_gray(0x22))
+                    .inner_margin(9),
+            )
+            .show(ui, |ui| match self.selected {
+                Tab::General => {
+                    let actions = self
+                        .general_view
+                        .show(ui, &general, &query, settings, page_ctx, true);
+                    for action in actions {
+                        self.run(action, settings, page_ctx);
+                    }
+                }
+                other => {
+                    let name = self
+                        .tabs
+                        .iter()
+                        .find(|t| t.tab == other)
+                        .map_or("", |t| t.name);
+                    ui.label(
+                        egui::RichText::new(format!("{name}:"))
+                            .size(24.0)
+                            .color(view::TITLE_COLOR),
+                    );
+                    ui.label("This page hasn't been ported yet.");
+                }
+            });
+
+        self.general = Some(general);
+        self.modals(ui.ctx(), settings, page_ctx);
+        closed
+    }
+
+    /// Runs a page button's action.
+    fn run(&mut self, action: Action, settings: &mut Settings, page_ctx: &PageContext) {
+        self.error = None;
+        match action {
+            Action::OpenAppDataDirectory => {
+                if let Some(dir) = &page_ctx.app_data_dir {
+                    open_folder(dir);
+                }
+            }
+            Action::ChooseCachePath => {
+                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                    settings.set(&keys::CACHE_PATH, dir.display().to_string());
+                }
+            }
+            Action::ResetCachePath => settings.set(&keys::CACHE_PATH, String::new()),
+            Action::ClearCache => self.confirm_clear_cache = true,
+            Action::OpenFontDialog => {
+                self.font = FontDialog {
+                    open: true,
+                    family: settings.get(&keys::CHAT_FONT_FAMILY),
+                    size: settings.get(&keys::CHAT_FONT_SIZE),
+                    weight: settings.get(&keys::CHAT_FONT_WEIGHT),
+                };
+            }
+        }
+    }
+
+    fn modals(&mut self, ctx: &egui::Context, settings: &mut Settings, page_ctx: &PageContext) {
+        if self.confirm_clear_cache {
+            let modal = egui::Modal::new(egui::Id::unique("clear-cache")).show(ctx, |ui| {
+                ui.heading("Clear cache");
+                ui.label("Are you sure that you want to clear your cache? Emotes may take longer to load next time Chatterino is started.");
+                ui.horizontal(|ui| {
+                    if ui.button("Yes").clicked() {
+                        let custom = settings.get(&keys::CACHE_PATH);
+                        let dir = if custom.is_empty() {
+                            page_ctx.cache_dir.clone()
+                        } else {
+                            Some(custom.into())
+                        };
+                        if let Some(dir) = dir {
+                            let _ = std::fs::remove_dir_all(&dir);
+                            if let Err(err) = std::fs::create_dir_all(&dir) {
+                                self.error = Some(format!("Could not recreate the cache folder: {err}"));
+                            }
+                        }
+                        self.confirm_clear_cache = false;
+                    }
+                    if ui.button("No").clicked() {
+                        self.confirm_clear_cache = false;
+                    }
+                });
+            });
+            if modal.should_close() {
+                self.confirm_clear_cache = false;
+            }
+        }
+
+        if self.font.open {
+            let mut open = true;
+            let mut apply = false;
+            egui::Window::new("Font")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    egui::Grid::new("font-grid").num_columns(2).show(ui, |ui| {
+                        ui.label("Family:");
+                        ui.text_edit_singleline(&mut self.font.family);
+                        ui.end_row();
+                        ui.label("Size:");
+                        ui.add(
+                            egui::DragValue::new(&mut self.font.size)
+                                .range(1..=99)
+                                .suffix("pt"),
+                        );
+                        ui.end_row();
+                        ui.label("Weight:");
+                        egui::ComboBox::from_id_salt("font-weight")
+                            .selected_text(font_weight_name(self.font.weight))
+                            .show_ui(ui, |ui| {
+                                for w in [100, 200, 300, 400, 500, 600, 700, 800, 900] {
+                                    ui.selectable_value(
+                                        &mut self.font.weight,
+                                        w,
+                                        font_weight_name(w),
+                                    );
+                                }
+                            });
+                        ui.end_row();
+                    });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Ok").clicked() {
+                            apply = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.font.open = false;
+                        }
+                    });
+                });
+            if apply {
+                general::set_font(
+                    settings,
+                    &self.font.family,
+                    self.font.size,
+                    self.font.weight,
+                );
+                self.font.open = false;
+            }
+            if !open {
+                self.font.open = false;
+            }
+        }
+
+        if let Some(err) = self.error.clone() {
+            egui::Window::new("Error")
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    ui.label(&err);
+                    if ui.button("Ok").clicked() {
+                        self.error = None;
+                    }
+                });
+        }
+    }
+}
+
+/// `QFont::Weight` names, as the font dialog lists them.
+fn font_weight_name(weight: i32) -> &'static str {
+    match weight {
+        100 => "Thin",
+        200 => "Extra Light",
+        300 => "Light",
+        400 => "Normal",
+        500 => "Medium",
+        600 => "Demi Bold",
+        700 => "Bold",
+        800 => "Extra Bold",
+        900 => "Black",
+        _ => "Custom",
+    }
+}
+
+/// A tab: 30px tall, 20px icon, name. The selected tab gets the `#222`
+/// background and `#4FC3F7` text (`SettingsDialog::selectTab`).
+fn tab_button(ui: &mut egui::Ui, entry: &TabEntry, selected: bool) -> bool {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(150.0, 30.0), egui::Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if selected {
+        ui.painter()
+            .rect_filled(rect, 0.0, egui::Color32::from_gray(0x22));
+    }
+    let icon_size = 20.0;
+    let pad = (30.0 - icon_size) / 2.0;
+    let icon_rect = egui::Rect::from_min_size(
+        rect.min + egui::vec2(pad, pad),
+        egui::vec2(icon_size, icon_size),
+    );
+    egui::Image::new(entry.icon.clone()).paint_at(ui, icon_rect);
+    let color = if selected {
+        view::TITLE_COLOR
+    } else {
+        egui::Color32::WHITE
+    };
+    ui.painter().text(
+        egui::pos2(rect.min.x + 3.0 * pad + icon_size, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        entry.name,
+        egui::FontId::proportional(14.0),
+        color,
+    );
+    response.clicked()
+}
+
+fn contains_ci(haystack: &str, needle: &str) -> bool {
+    haystack.to_lowercase().contains(&needle.to_lowercase())
+}
+
+/// Opens a folder in the system file manager (`QDesktopServices::openUrl`).
+fn open_folder(dir: &Path) {
+    #[cfg(windows)]
+    let program = "explorer";
+    #[cfg(target_os = "macos")]
+    let program = "open";
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let program = "xdg-open";
+    if let Err(err) = std::process::Command::new(program).arg(dir).spawn() {
+        tracing::warn!("could not open {}: {err}", dir.display());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tabs_match_cpp_order() {
+        let names: Vec<&str> = tabs().iter().map(|t| t.name).collect();
+        assert_eq!(
+            names,
+            [
+                "General",
+                "Accounts",
+                "Nicknames",
+                "Commands",
+                "Highlights",
+                "Ignores",
+                "Filters",
+                "Hotkeys",
+                "Moderation",
+                "Live Notifications",
+                "External tools",
+                "Plugins",
+                "About"
+            ]
+        );
+    }
+
+    #[test]
+    fn cancel_restores_and_ok_saves() {
+        let mut settings = Settings::in_memory();
+        let mut dialog = SettingsDialog::default();
+        dialog.show_dialog(&mut settings, Preference::None);
+        settings.set(&keys::SHOW_JOINS, true);
+        dialog.close(&mut settings, &Closed::Cancel);
+        assert!(!settings.get(&keys::SHOW_JOINS));
+        assert!(!dialog.is_open());
+
+        dialog.show_dialog(&mut settings, Preference::None);
+        settings.set(&keys::SHOW_JOINS, true);
+        dialog.close(&mut settings, &Closed::Ok);
+        assert!(settings.get(&keys::SHOW_JOINS));
+    }
+
+    #[test]
+    fn streamer_mode_preference_searches() {
+        let mut settings = Settings::in_memory();
+        let mut dialog = SettingsDialog {
+            search: "old".into(),
+            ..Default::default()
+        };
+        dialog.show_dialog(&mut settings, Preference::StreamerMode);
+        assert_eq!(dialog.search, "Streamer Mode");
+        assert_eq!(dialog.selected, Tab::General);
+        dialog.show_dialog(&mut settings, Preference::About);
+        assert_eq!(dialog.search, "");
+        assert_eq!(dialog.selected, Tab::About);
+    }
+}

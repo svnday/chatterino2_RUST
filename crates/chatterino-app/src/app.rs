@@ -19,11 +19,11 @@ use crate::accounts::{self, Account};
 use crate::chat_view::ChatView;
 use crate::emotes::EmoteLoader;
 use crate::images::ImageStore;
+use crate::settings_dialog::view::PageContext;
+use crate::settings_dialog::{Preference, SettingsDialog};
+use chatterino_settings::{Settings, keys};
 
 const TABS_KEY: &str = "tabs";
-/// Chatterino's `/behaviour/allowDuplicateMessages` setting, default on.
-/// Becomes a real setting with the settings store.
-const ALLOW_DUPLICATE_MESSAGES: bool = true;
 /// `WindowManager::WINDOW_LAYOUT_FILENAME`.
 const WINDOW_LAYOUT_FILENAME: &str = "window-layout.json";
 const HEADER_HEIGHT: f32 = 26.0;
@@ -110,6 +110,9 @@ pub struct ChatterinoApp {
     focused: Option<SplitId>,
     channel_dialog: Option<ChannelDialog>,
     dragging: Option<ResizeHandle>,
+    /// Every setting, saved in `settings.json` next to the layout.
+    settings: Settings,
+    settings_dialog: SettingsDialog,
 }
 
 impl ChatterinoApp {
@@ -133,6 +136,18 @@ impl ChatterinoApp {
         let mut emotes = EmoteLoader::new(runtime.clone(), http, cc.egui_ctx.clone());
         emotes.set_auth(account.as_ref().and_then(helix_auth));
         emotes.load_globals();
+
+        egui_extras::install_image_loaders(&cc.egui_ctx);
+        let settings = match settings_dir() {
+            Some(dir) => {
+                let (settings, err) = Settings::load(&dir);
+                if let Some(err) = err {
+                    tracing::warn!("settings.json: {err}");
+                }
+                settings
+            }
+            None => Settings::in_memory(),
+        };
 
         let mut ids = Ids::default();
         let layout_path = settings_dir().map(|d| d.join(WINDOW_LAYOUT_FILENAME));
@@ -179,6 +194,8 @@ impl ChatterinoApp {
             focused: None,
             channel_dialog: None,
             dragging: None,
+            settings,
+            settings_dialog: SettingsDialog::default(),
         };
         app.sync_channels();
         app
@@ -627,7 +644,7 @@ impl ChatterinoApp {
             input,
             &channel.last_sent_message,
             high_rate_limit,
-            ALLOW_DUPLICATE_MESSAGES,
+            self.settings.get(&keys::ALLOW_DUPLICATE_MESSAGES),
         );
         if text.is_empty() {
             return;
@@ -656,7 +673,24 @@ impl ChatterinoApp {
         let mut add = false;
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                self.account_button(ui);
+                // The notebook's preferences button
+                // (`/appearance/hidePreferencesButton`).
+                if !self.settings.get(&keys::HIDE_PREFERENCES_BUTTON)
+                    && ui
+                        .add(
+                            egui::Button::image(egui::include_image!(
+                                "../../../resources/buttons/settings-darkMode.svg"
+                            ))
+                            .frame(false),
+                        )
+                        .on_hover_text("Settings")
+                        .clicked()
+                {
+                    self.open_settings(Preference::None);
+                }
+                if !self.settings.get(&keys::HIDE_USER_BUTTON) {
+                    self.account_button(ui);
+                }
                 ui.with_layout(
                     egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
                     |ui| {
@@ -933,6 +967,12 @@ impl ChatterinoApp {
                 .is_some_and(|a| a.login.eq_ignore_ascii_case(&channel.name))
     }
 
+    /// `SettingsDialog::showDialog`.
+    fn open_settings(&mut self, preference: Preference) {
+        self.settings_dialog
+            .show_dialog(&mut self.settings, preference);
+    }
+
     /// `WindowManager::save`, whenever the layout changed.
     fn save_layout(&mut self) {
         let Some(path) = &self.layout_path else {
@@ -971,6 +1011,22 @@ impl eframe::App for ChatterinoApp {
         self.emotes.poll(&mut self.state);
         self.login_window();
         self.channel_dialog_window();
+        // Ctrl+P: the default "openSettings" window hotkey.
+        if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::P)) {
+            self.open_settings(Preference::None);
+        }
+        let page_ctx = PageContext {
+            app_data_dir: settings_dir().and_then(|d| d.parent().map(PathBuf::from)),
+            cache_dir: settings_dir().and_then(|d| d.parent().map(|p| p.join("Cache"))),
+            font_label: format!(
+                "{}, {}pt",
+                self.settings.get(&keys::CHAT_FONT_FAMILY),
+                self.settings.get(&keys::CHAT_FONT_SIZE)
+            ),
+        };
+        let ctx = ui.ctx().clone();
+        self.settings_dialog
+            .show(&ctx, &mut self.settings, &page_ctx);
 
         egui::Panel::top("tabs").show(ui, |ui| self.tab_bar(ui));
         egui::CentralPanel::default()
@@ -986,6 +1042,7 @@ impl eframe::App for ChatterinoApp {
         };
         eframe::set_value(storage, TABS_KEY, &saved);
         self.save_layout();
+        self.settings.save();
     }
 
     fn auto_save_interval(&self) -> std::time::Duration {
