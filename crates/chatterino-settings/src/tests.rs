@@ -1,0 +1,344 @@
+use std::fs;
+use std::path::PathBuf;
+
+use serde_json::json;
+
+use super::*;
+use crate::enums::*;
+
+/// A fresh empty directory under the system temp dir.
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "chatterino-settings-test-{name}-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn defaults_match_cpp() {
+    let s = Settings::in_memory();
+    assert!(s.get(&keys::SHOW_TIMESTAMPS));
+    assert_eq!(s.get(&keys::TIMESTAMP_FORMAT), "h:mm");
+    assert_eq!(s.get(&keys::UI_SCALE), 1.0);
+    assert_eq!(s.get(&keys::BOLD_SCALE), 63.0);
+    assert_eq!(s.get(&keys::CUSTOM_THEME_MULTIPLIER), -0.5);
+    assert_eq!(s.get(&keys::LAST_MESSAGE_COLOR), "#7f2026");
+    assert_eq!(
+        s.get(&keys::LAST_MESSAGE_PATTERN),
+        LastMessageLineStyle::Solid
+    );
+    assert_eq!(
+        s.get(&keys::USERNAME_DISPLAY_MODE),
+        UsernameDisplayMode::UsernameAndLocalizedName
+    );
+    assert_eq!(
+        s.get(&keys::USERNAME_RIGHT_CLICK_MODIFIER),
+        KeyboardModifier::Shift
+    );
+    assert_eq!(
+        s.get(&keys::LAST_POPUP_SIZE),
+        Size {
+            width: 300,
+            height: 500
+        }
+    );
+    assert_eq!(s.get(&keys::TIMEOUT_BUTTONS).len(), 8);
+    assert_eq!(s.get(&keys::TWITCH_MESSAGE_HISTORY_LIMIT), 800);
+    assert_eq!(
+        s.get(&keys::PREFERRED_QUALITY),
+        StreamLinkPreferredQuality::Choose
+    );
+    assert_eq!(s.get(&keys::THEME_NAME), "Dark");
+    assert!(!s.get(&keys::OPEN_LINKS_INCOGNITO));
+    assert!(!s.has_unsaved_changes());
+}
+
+#[test]
+fn paths_are_unique() {
+    let mut seen = std::collections::HashSet::new();
+    for path in keys::ALL_PATHS {
+        assert!(path.starts_with('/'), "{path}");
+        assert!(seen.insert(path), "duplicate setting path {path}");
+    }
+    // Every typed setting from Settings.hpp (231), plus the five from other
+    // C++ classes.
+    assert_eq!(keys::ALL_PATHS.len(), 236);
+}
+
+#[test]
+fn set_writes_nested_objects() {
+    let mut s = Settings::in_memory();
+    s.set(&keys::SHOW_TIMESTAMPS, false);
+    assert_eq!(
+        s.get_raw("/appearance"),
+        Some(&json!({ "messages": { "showTimestamps": false } }))
+    );
+    assert!(s.has_unsaved_changes());
+}
+
+#[test]
+fn setting_same_value_is_not_a_change() {
+    let mut s = Settings::in_memory();
+    s.set(&keys::SHOW_JOINS, true);
+    let generation = s.generation();
+    s.set(&keys::SHOW_JOINS, true);
+    assert_eq!(s.generation(), generation);
+}
+
+#[test]
+fn reads_values_like_pajlada() {
+    let mut s = Settings::in_memory();
+    // pajlada reads the int 1 as true and any other int as false.
+    s.set_raw("/behaviour/showJoins", json!(1));
+    assert!(s.get(&keys::SHOW_JOINS));
+    s.set_raw("/behaviour/showJoins", json!(2));
+    assert!(!s.get(&keys::SHOW_JOINS));
+    // Ints may be stored as doubles.
+    s.set_raw("/appearance/currentFontSize", json!(14.0));
+    assert_eq!(s.get(&keys::CHAT_FONT_SIZE), 14);
+    // Wrong types fall back to the default.
+    s.set_raw("/appearance/messages/timestampFormat", json!(5));
+    assert_eq!(s.get(&keys::TIMESTAMP_FORMAT), "h:mm");
+}
+
+#[test]
+fn enum_string_settings_are_lower_case_and_case_insensitive() {
+    let mut s = Settings::in_memory();
+    s.set(
+        &keys::PREFERRED_QUALITY,
+        StreamLinkPreferredQuality::AudioOnly,
+    );
+    assert_eq!(
+        s.get_raw("/external/streamlink/quality"),
+        Some(&json!("audio only"))
+    );
+    s.set_raw("/misc/chatSendProtocol", json!("HeLiX"));
+    assert!(should_send_helix_chat(&s));
+    s.set_raw("/misc/chatSendProtocol", json!("bogus"));
+    assert_eq!(s.get(&keys::CHAT_SEND_PROTOCOL), ChatSendProtocol::Default);
+}
+
+#[test]
+fn int_enum_settings_store_cpp_values() {
+    let mut s = Settings::in_memory();
+    s.set(&keys::LAST_MESSAGE_PATTERN, LastMessageLineStyle::Dotted);
+    assert_eq!(
+        s.get_raw("/appearance/messages/lastMessagePattern"),
+        Some(&json!(10))
+    );
+    s.set(&keys::PAUSE_CHAT_MODIFIER, KeyboardModifier::Control);
+    assert_eq!(
+        s.get_raw("/behaviour/pauseChatModifier"),
+        Some(&json!(0x0400_0000))
+    );
+}
+
+#[test]
+fn timeout_buttons_are_pairs() {
+    let s = Settings::in_memory();
+    let mut s2 = Settings::in_memory();
+    s2.set(&keys::TIMEOUT_BUTTONS, s.get(&keys::TIMEOUT_BUTTONS));
+    let raw = s2.get_raw("/timeouts/timeoutButtons").unwrap();
+    assert_eq!(raw[0], json!(["s", 1]));
+    assert_eq!(raw[7], json!(["w", 1]));
+}
+
+#[test]
+fn snapshot_restores_values() {
+    let mut s = Settings::in_memory();
+    s.set(&keys::SHOW_PARTS, true);
+    s.save_snapshot();
+    s.set(&keys::SHOW_PARTS, false);
+    s.set(&keys::EMOTE_SCALE, 2.0);
+    s.restore_snapshot();
+    assert!(s.get(&keys::SHOW_PARTS));
+    assert_eq!(s.get(&keys::EMOTE_SCALE), 1.0);
+}
+
+#[test]
+fn muted_channels() {
+    let mut s = Settings::in_memory();
+    assert!(toggle_muted_channel(&mut s, "Forsen"));
+    assert!(is_muted_channel(&s, "forsen"));
+    mute_channel(&mut s, "FORSEN");
+    assert_eq!(s.get(&keys::MUTED_CHANNELS), vec!["Forsen".to_owned()]);
+    assert!(!toggle_muted_channel(&mut s, "forsen"));
+    assert!(s.get(&keys::MUTED_CHANNELS).is_empty());
+}
+
+#[test]
+fn ui_scale_is_clamped() {
+    let mut s = Settings::in_memory();
+    set_clamped_ui_scale(&mut s, 50.0);
+    assert_eq!(clamped_ui_scale(&s), 10.0);
+    s.set(&keys::UI_SCALE, 0.0);
+    assert_eq!(clamped_ui_scale(&s), 0.2);
+}
+
+#[test]
+fn missing_file_is_a_first_launch() {
+    let dir = temp_dir("missing");
+    let (s, err) = Settings::load(&dir);
+    assert!(err.is_none());
+    assert!(s.get(&keys::SHOW_TIMESTAMPS));
+}
+
+#[test]
+fn keeps_unknown_keys_and_order() {
+    let dir = temp_dir("unknown");
+    let original = r#"{
+    "highlighting": {
+        "highlights2": [
+            {
+                "pattern": "abc"
+            }
+        ]
+    },
+    "appearance": {
+        "messages": {
+            "showTimestamps": false
+        }
+    }
+}"#;
+    fs::write(dir.join(FILE_NAME), original).unwrap();
+    let (mut s, err) = Settings::load(&dir);
+    assert!(err.is_none());
+    assert!(!s.get(&keys::SHOW_TIMESTAMPS));
+
+    // No change: no save.
+    assert_eq!(s.save(), SaveResult::Skipped);
+
+    s.set(&keys::SHOW_JOINS, true);
+    assert_eq!(s.save(), SaveResult::Success);
+    let saved = fs::read_to_string(dir.join(FILE_NAME)).unwrap();
+    // Same 4-space layout and key order as rapidjson; the new key at the end.
+    assert!(
+        saved.starts_with(&original[..original.len() - 2]),
+        "{saved}"
+    );
+    assert!(saved.contains(
+        r#""behaviour": {
+        "showJoins": true
+    }"#
+    ));
+    assert_eq!(s.save(), SaveResult::Skipped);
+}
+
+#[test]
+fn save_rotates_nine_backups() {
+    let dir = temp_dir("backups");
+    let (mut s, _) = Settings::load(&dir);
+    for i in 0..12 {
+        s.set(&keys::CHAT_FONT_SIZE, i);
+        assert_eq!(s.save(), SaveResult::Success);
+    }
+    let read = |name: &str| -> serde_json::Value {
+        serde_json::from_str(&fs::read_to_string(dir.join(name)).unwrap()).unwrap()
+    };
+    assert_eq!(read("settings.json")["appearance"]["currentFontSize"], 11);
+    assert_eq!(
+        read("settings.json.bkp-1")["appearance"]["currentFontSize"],
+        10
+    );
+    assert_eq!(
+        read("settings.json.bkp-9")["appearance"]["currentFontSize"],
+        2
+    );
+    assert!(!dir.join("settings.json.bkp-10").exists());
+    assert!(!dir.join("settings.json.tmp").exists());
+
+    let backups = find_backups(&dir);
+    assert_eq!(backups.len(), 9);
+    assert!(backups.iter().all(|b| b.state == BackupState::Ok));
+}
+
+#[test]
+fn recovers_from_tmp_file() {
+    let dir = temp_dir("tmp");
+    fs::write(dir.join(FILE_NAME), "{ broken").unwrap();
+    fs::write(
+        dir.join("settings.json.tmp"),
+        r#"{"behaviour": {"showParts": true}}"#,
+    )
+    .unwrap();
+    let (s, err) = Settings::load(&dir);
+    assert!(err.is_none());
+    assert!(s.get(&keys::SHOW_PARTS));
+    assert!(!dir.join("settings.json.tmp").exists());
+    let fixed = fs::read_to_string(dir.join(FILE_NAME)).unwrap();
+    assert!(fixed.contains("showParts"));
+}
+
+#[test]
+fn broken_file_reports_error_and_restores_from_backup() {
+    let dir = temp_dir("broken");
+    fs::write(dir.join(FILE_NAME), "{ broken").unwrap();
+    fs::write(
+        dir.join("settings.json.bkp-1"),
+        r#"{"behaviour": {"showJoins": true}}"#,
+    )
+    .unwrap();
+    fs::write(dir.join("settings.json.bkp-2"), "nope").unwrap();
+    let (mut s, err) = Settings::load(&dir);
+    assert!(matches!(err, Some(LoadError::Json(_))));
+    assert_eq!(err.unwrap().to_string(), "File contained malformed JSON");
+    assert!(!s.get(&keys::SHOW_JOINS));
+
+    let backups = find_backups(&dir);
+    assert_eq!(backups.len(), 2);
+    let good = backups.iter().find(|b| b.state == BackupState::Ok).unwrap();
+    assert!(backups.iter().any(|b| b.state == BackupState::BadContents));
+    restore_backup(&good.path, &dir).unwrap();
+    s.reload().unwrap();
+    assert!(s.get(&keys::SHOW_JOINS));
+}
+
+#[test]
+fn migrations_run_once() {
+    let dir = temp_dir("migrate");
+    let (mut s, _) = Settings::load(&dir);
+    let mut runs = 0;
+    s.migrate_with(1, |_| runs += 1);
+    s.migrate_with(1, |_| runs += 1);
+    assert_eq!(runs, 1);
+    assert_eq!(s.get(&keys::SETTINGS_VERSION), 1);
+    // Saved after migrating.
+    assert!(
+        fs::read_to_string(dir.join(FILE_NAME))
+            .unwrap()
+            .contains("settingsVersion")
+    );
+}
+
+#[test]
+fn disabled_save_skips() {
+    let dir = temp_dir("disabled");
+    let (mut s, _) = Settings::load(&dir);
+    s.set(&keys::SHOW_JOINS, true);
+    s.disable_save();
+    assert_eq!(s.save(), SaveResult::Skipped);
+    assert!(!dir.join(FILE_NAME).exists());
+}
+
+#[test]
+fn serde_helpers_round_trip() {
+    #[derive(serde::Serialize, serde::Deserialize, Default, PartialEq, Debug)]
+    struct Nickname {
+        name: String,
+        replace: String,
+    }
+    let mut s = Settings::in_memory();
+    let v = vec![Nickname {
+        name: "a".into(),
+        replace: "b".into(),
+    }];
+    s.set_serde(keys::NICKNAMES, &v);
+    let back: Vec<Nickname> = s.get_serde(keys::NICKNAMES);
+    assert_eq!(back, v);
+    s.set_raw(keys::NICKNAMES, json!("garbage"));
+    let back: Vec<Nickname> = s.get_serde(keys::NICKNAMES);
+    assert!(back.is_empty());
+}
