@@ -5,6 +5,7 @@
 
 pub mod color;
 mod message;
+pub mod paths;
 pub mod send;
 pub mod words;
 

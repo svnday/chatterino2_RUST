@@ -1,8 +1,10 @@
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Instant;
 
+use chatterino_core::paths::Paths;
 use chatterino_core::send::{SendLimiter, SendRefused, prepare_message};
 use chatterino_core::{ChatState, Message};
+use chatterino_providers::cache::DiskCache;
 use chatterino_providers::twitch::HelixAuth;
 use chatterino_twitch::{
     ClientConfig, ClientEvent, Credentials, RoomState, TwitchClient, TwitchEvent,
@@ -88,7 +90,12 @@ impl ChatterinoApp {
 
         let (client, events) = start_client(&runtime, &cc.egui_ctx, account.as_ref());
         let http = chatterino_providers::http_client();
-        let images = ImageStore::new(runtime.clone(), http.clone(), cc.egui_ctx.clone());
+        let images = ImageStore::new(
+            runtime.clone(),
+            http.clone(),
+            cc.egui_ctx.clone(),
+            disk_cache(&runtime),
+        );
         let mut emotes = EmoteLoader::new(runtime.clone(), http, cc.egui_ctx.clone());
         emotes.set_auth(account.as_ref().and_then(helix_auth));
         emotes.load_globals();
@@ -599,6 +606,28 @@ fn room_modes(state: &RoomState) -> String {
         _ => {}
     }
     modes.join(" · ")
+}
+
+/// The image cache under the app-data folder, reading the C++
+/// Chatterino's cache too. Old files are deleted a minute after start, as
+/// in `RunGui.cpp`.
+fn disk_cache(runtime: &Handle) -> DiskCache {
+    let dir = match Paths::new(None) {
+        Ok(paths) => paths.cache_directory(""),
+        Err(err) => {
+            tracing::warn!(%err, "no app data folder; caching in the temp folder");
+            std::env::temp_dir().join("chatterino-rust-cache")
+        }
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    let cpp = Paths::cpp_root().map(|root| root.join("Cache"));
+    let cache = DiskCache::new(dir, cpp);
+    let old = cache.clone();
+    runtime.spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        let _ = tokio::task::spawn_blocking(move || old.remove_old()).await;
+    });
+    cache
 }
 
 #[cfg(test)]
