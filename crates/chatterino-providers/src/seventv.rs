@@ -1,5 +1,6 @@
 //! 7TV emotes. Ported from `providers/seventv/SeventvEmotes.cpp` and
-//! `SeventvAPI.cpp`. Live emote updates (the 7TV event API) come later.
+//! `SeventvAPI.cpp`, including the emote changes the event API reports
+//! (`SeventvEmotes::addEmote`, `updateEmote`, `getEmoteSet`).
 
 use std::sync::Arc;
 
@@ -9,6 +10,7 @@ use crate::{Emote, EmoteMap, FetchError, Image, ImageSet, Provider, get_text};
 
 pub const GLOBAL_EMOTE_SET_URL: &str = "https://7tv.io/v3/emote-sets/global";
 pub const USER_URL: &str = "https://7tv.io/v3/users/twitch/";
+pub const EMOTE_SET_URL: &str = "https://7tv.io/v3/emote-sets/";
 
 /// `SeventvActiveEmoteFlag::ZeroWidth`.
 const ACTIVE_FLAG_ZERO_WIDTH: i64 = 1 << 0;
@@ -65,6 +67,10 @@ struct File {
 #[derive(Deserialize)]
 struct EmoteSet {
     #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
     emotes: Vec<ActiveEmote>,
 }
 
@@ -72,6 +78,33 @@ struct EmoteSet {
 struct User {
     #[serde(default)]
     emote_set: Option<EmoteSet>,
+    #[serde(default)]
+    user: Option<UserInfo>,
+}
+
+#[derive(Deserialize)]
+struct UserInfo {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    connections: Vec<Connection>,
+}
+
+#[derive(Deserialize)]
+struct Connection {
+    #[serde(default)]
+    platform: String,
+}
+
+/// `SeventvEmotes::ChannelInfo`: what to subscribe to for live updates.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChannelInfo {
+    /// The 7TV user ID.
+    pub user_id: String,
+    /// The active emote set's ID.
+    pub emote_set_id: String,
+    /// Which of the user's connections is the Twitch one.
+    pub twitch_connection_index: usize,
 }
 
 /// `SeventvEmotes::createImageSet`: the first four WEBP files, each scaled
@@ -103,50 +136,145 @@ fn image_set(host: &Host) -> Option<ImageSet> {
     })
 }
 
-fn parse_emotes(emotes: Vec<ActiveEmote>, is_global: bool) -> EmoteMap {
+/// `createTooltip` / `createAliasedTooltip`.
+fn tooltip(name: &str, base_name: Option<&str>, author: &str, is_global: bool) -> String {
     let kind = if is_global { "Global" } else { "Channel" };
+    match base_name {
+        Some(base) => format!("{name}\nAlias of {base}\n{kind} 7TV Emote\nBy: {author}"),
+        None => format!("{name}\n{kind} 7TV Emote\nBy: {author}"),
+    }
+}
+
+/// `createEmote`, after `checkEmoteVisibility`; `None` if the emote is
+/// hidden or has no images.
+fn make_emote(active: ActiveEmote, is_global: bool) -> Option<Emote> {
+    let data = active.data?;
+    // checkEmoteVisibility; showUnlistedSevenTVEmotes defaults to off.
+    if !data.listed || data.flags & EMOTE_FLAG_TWITCH_DISALLOWED != 0 {
+        return None;
+    }
+    let Some(images) = image_set(&data.host) else {
+        tracing::debug!(emote = active.name, "7TV emote without images");
+        return None;
+    };
+    let author = data
+        .owner
+        .map(|o| o.display_name)
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "<deleted>".to_owned());
+    let base_name = (active.name != data.name).then_some(data.name.as_str());
+    Some(Emote {
+        images,
+        tooltip: tooltip(&active.name, base_name, &author, is_global),
+        home_page: Some(format!("https://7tv.app/emotes/{}", active.id)),
+        zero_width: active.flags & ACTIVE_FLAG_ZERO_WIDTH != 0,
+        provider: Provider::SevenTv,
+        id: active.id,
+        name: active.name,
+    })
+}
+
+fn parse_emotes(emotes: Vec<ActiveEmote>, is_global: bool) -> EmoteMap {
     let mut map = EmoteMap::new();
     for active in emotes {
-        let Some(data) = active.data else { continue };
-        // checkEmoteVisibility; showUnlistedSevenTVEmotes defaults to off.
-        if !data.listed || data.flags & EMOTE_FLAG_TWITCH_DISALLOWED != 0 {
-            continue;
+        if let Some(emote) = make_emote(active, is_global) {
+            map.insert(emote.name.clone(), Arc::new(emote));
         }
-        let Some(images) = image_set(&data.host) else {
-            tracing::debug!(emote = active.name, "7TV emote without images");
-            continue;
-        };
-        let author = data
-            .owner
-            .map(|o| o.display_name)
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| "<deleted>".to_owned());
-        let tooltip = if active.name == data.name {
-            format!("{}\n{kind} 7TV Emote\nBy: {author}", active.name)
-        } else {
-            format!(
-                "{}\nAlias of {}\n{kind} 7TV Emote\nBy: {author}",
-                active.name, data.name
-            )
-        };
-        let emote = Emote {
-            images,
-            tooltip,
-            home_page: Some(format!("https://7tv.app/emotes/{}", active.id)),
-            zero_width: active.flags & ACTIVE_FLAG_ZERO_WIDTH != 0,
-            provider: Provider::SevenTv,
-            id: active.id,
-            name: active.name.clone(),
-        };
-        map.insert(active.name, Arc::new(emote));
     }
     map
+}
+
+/// `SeventvEmotes::addEmote`: the channel emote an event API `pushed`
+/// value describes, or `None` if it is hidden or has no images.
+pub fn parse_active_emote(json: &serde_json::Value) -> Option<Emote> {
+    let active = ActiveEmote::deserialize(json).ok()?;
+    make_emote(active, false)
+}
+
+/// `createUpdatedEmote`: `old` renamed to `new_name`, keeping its images.
+/// Renaming an alias back to the emote's own name drops the alias.
+pub fn renamed(old: &Emote, new_name: &str) -> Emote {
+    // The author and original name are only kept in the tooltip:
+    // "name\n[Alias of base\n]Channel 7TV Emote\nBy: author".
+    let lines: Vec<&str> = old.tooltip.lines().collect();
+    let author = lines
+        .last()
+        .and_then(|l| l.strip_prefix("By: "))
+        .unwrap_or("<deleted>");
+    let base_name = lines
+        .iter()
+        .find_map(|l| l.strip_prefix("Alias of "))
+        .unwrap_or(&old.name);
+    let is_global = old.tooltip.contains("\nGlobal 7TV Emote");
+    let to_non_aliased = base_name == new_name;
+    Emote {
+        name: new_name.to_owned(),
+        tooltip: tooltip(
+            new_name,
+            (!to_non_aliased).then_some(base_name),
+            author,
+            is_global,
+        ),
+        ..old.clone()
+    }
 }
 
 /// Parses `GET /v3/emote-sets/global`.
 pub fn parse_global(json: &str) -> Result<EmoteMap, serde_json::Error> {
     let set: EmoteSet = serde_json::from_str(json)?;
     Ok(parse_emotes(set.emotes, true))
+}
+
+/// The live-update subscription info from `GET /v3/users/twitch/{id}`
+/// (`loadChannelEmotes`'s `ChannelInfo`). `None` without emotes, as the
+/// C++ only subscribes when the channel has some.
+pub fn parse_channel_info(json: &str) -> Result<Option<ChannelInfo>, serde_json::Error> {
+    let user: User = serde_json::from_str(json)?;
+    let Some(set) = user.emote_set else {
+        return Ok(None);
+    };
+    if parse_emotes(set.emotes, false).is_empty() {
+        return Ok(None);
+    }
+    let info = user.user.unwrap_or(UserInfo {
+        id: String::new(),
+        connections: Vec::new(),
+    });
+    let index = info
+        .connections
+        .iter()
+        .position(|c| c.platform == "TWITCH")
+        .unwrap_or(info.connections.len());
+    Ok(Some(ChannelInfo {
+        user_id: info.id,
+        emote_set_id: set.id,
+        twitch_connection_index: index,
+    }))
+}
+
+/// Parses `GET /v3/emote-sets/{id}`: the emotes and the set's name
+/// (`SeventvEmotes::getEmoteSet`).
+pub fn parse_emote_set(json: &str) -> Result<(EmoteMap, String), serde_json::Error> {
+    let set: EmoteSet = serde_json::from_str(json)?;
+    Ok((parse_emotes(set.emotes, false), set.name))
+}
+
+/// `SeventvAPI::getEmoteSet`.
+pub async fn fetch_emote_set(
+    client: &reqwest::Client,
+    emote_set_id: &str,
+) -> Result<(EmoteMap, String), FetchError> {
+    let url = format!("{EMOTE_SET_URL}{emote_set_id}");
+    Ok(parse_emote_set(&get_text(client, &url, |r| r).await?)?)
+}
+
+/// `SeventvAPI::getUserByTwitchID`, for [`parse_channel_info`].
+pub async fn fetch_channel_info(
+    client: &reqwest::Client,
+    channel_id: &str,
+) -> Result<Option<ChannelInfo>, FetchError> {
+    let url = format!("{USER_URL}{channel_id}");
+    Ok(parse_channel_info(&get_text(client, &url, |r| r).await?)?)
 }
 
 /// Parses `GET /v3/users/twitch/{channel id}`.
@@ -234,5 +362,58 @@ mod tests {
         let map = parse_channel(&json).unwrap();
         assert!(map["wideSpeedLaugh3"].tooltip.contains("Channel 7TV Emote"));
         assert!(parse_channel(r#"{"id":"1"}"#).unwrap().is_empty());
+    }
+
+    #[test]
+    fn live_updates_add_and_rename() {
+        let json: serde_json::Value = serde_json::from_str(&format!(
+            r#"{{"id":"e9","name":"alias","flags":0,"data":{{"name":"Orig","flags":0,"listed":true,"owner":{{"display_name":"Me"}},"host":{{"url":"//cdn.7tv.app/emote/e9","files":{f}}}}}}}"#,
+            f = files()
+        ))
+        .unwrap();
+        let emote = parse_active_emote(&json).unwrap();
+        assert_eq!(
+            emote.tooltip,
+            "alias\nAlias of Orig\nChannel 7TV Emote\nBy: Me"
+        );
+        let other = renamed(&emote, "other");
+        assert_eq!(other.name, "other");
+        assert_eq!(
+            other.tooltip,
+            "other\nAlias of Orig\nChannel 7TV Emote\nBy: Me"
+        );
+        assert_eq!(other.images, emote.images);
+        let back = renamed(&other, "Orig");
+        assert_eq!(back.tooltip, "Orig\nChannel 7TV Emote\nBy: Me");
+        let again = renamed(&back, "x");
+        assert_eq!(again.tooltip, "x\nAlias of Orig\nChannel 7TV Emote\nBy: Me");
+    }
+
+    #[test]
+    fn parses_channel_info() {
+        let json = format!(
+            r#"{{"id":"1","user":{{"id":"u1","connections":[{{"platform":"YOUTUBE"}},{{"platform":"TWITCH"}}]}},"emote_set":{{"id":"s1","emotes":[{{"id":"e1","name":"a","flags":0,"data":{{"name":"a","flags":0,"listed":true,"host":{{"url":"//x","files":{f}}}}}}}]}}}}"#,
+            f = files()
+        );
+        let info = parse_channel_info(&json).unwrap().unwrap();
+        assert_eq!(
+            info,
+            ChannelInfo {
+                user_id: "u1".into(),
+                emote_set_id: "s1".into(),
+                twitch_connection_index: 1
+            }
+        );
+        assert!(
+            parse_channel_info(r#"{"emote_set":{"id":"s","emotes":[]}}"#)
+                .unwrap()
+                .is_none()
+        );
+        let (map, name) = parse_emote_set(&format!(
+            r#"{{"id":"s2","name":"New set","emotes":[{{"id":"e1","name":"a","flags":0,"data":{{"name":"a","flags":0,"listed":true,"host":{{"url":"//x","files":{f}}}}}}}]}}"#,
+            f = files()
+        ))
+        .unwrap();
+        assert_eq!((map.len(), name.as_str()), (1, "New set"));
     }
 }

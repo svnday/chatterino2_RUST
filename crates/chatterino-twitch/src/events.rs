@@ -344,7 +344,7 @@ fn parse_chat_message(msg: &IrcMessage) -> Option<ChatMessage> {
         text,
         is_action,
         bits: msg.tags.get("bits").and_then(|b| b.parse().ok()),
-        timestamp_ms: msg.tags.get("tmi-sent-ts").and_then(|t| t.parse().ok()),
+        timestamp_ms: message_time_ms(msg),
         reply_parent,
         is_echo: false,
         first_message: msg.tags.get("first-msg") == Some("1"),
@@ -382,6 +382,17 @@ fn parse_room_state(msg: &IrcMessage) -> Option<RoomState> {
         slow: msg.tags.get("slow").and_then(|v| v.parse().ok()),
         subs_only: flag("subs-only"),
     })
+}
+
+/// `calculateMessageTimeBase` (`util/IrcHelpers.cpp`): messages from the
+/// recent-messages API (`historical`) use `rm-received-ts`, falling back to
+/// `tmi-sent-ts`; live messages use `tmi-sent-ts`.
+fn message_time_ms(msg: &IrcMessage) -> Option<i64> {
+    let ts = |name: &str| msg.tags.get(name).and_then(|t| t.parse().ok());
+    if msg.tags.get("historical").is_some() {
+        return ts("rm-received-ts").or_else(|| ts("tmi-sent-ts"));
+    }
+    ts("tmi-sent-ts")
 }
 
 #[cfg(test)]
