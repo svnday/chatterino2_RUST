@@ -2,6 +2,7 @@ use chatterino_twitch::{Badge, ChatMessage, EmoteRange};
 use chrono::{DateTime, Local, TimeZone, Utc};
 
 use crate::color;
+use crate::highlights::Rgba;
 use crate::words::{self, EmoteSets, Word};
 
 /// An RGB color the UI can draw directly.
@@ -38,8 +39,17 @@ pub struct Message {
     pub seq: u64,
     pub is_action: bool,
     pub reply_to: Option<String>,
-    /// Shown with a highlight background (subs, resubs, announcements).
+    /// `MessageFlag::Highlighted`: one or more highlights matched.
     pub highlighted: bool,
+    /// The background a matching highlight asked for (`highlightColor`),
+    /// blended over the normal background.
+    pub highlight_color: Option<Rgba>,
+    /// `MessageFlag::ShowInMentions`: copied to the `/mentions` channel.
+    pub show_in_mentions: bool,
+    /// The channel it was sent in, shown as `#channel` in `/mentions`.
+    pub channel: String,
+    /// For a received whisper, who it was sent to (`sender -> me:`).
+    pub whisper_to: Option<String>,
     /// Greyed out after a timeout, ban or deletion.
     pub disabled: bool,
     pub deleted: bool,
@@ -84,6 +94,10 @@ impl Message {
             is_action: m.is_action,
             reply_to: m.reply_parent.as_ref().map(|p| p.display_name.clone()),
             highlighted: false,
+            highlight_color: None,
+            show_in_mentions: false,
+            channel: m.channel.clone(),
+            whisper_to: None,
             disabled: false,
             deleted: false,
             disconnected_marker: false,
@@ -104,7 +118,9 @@ impl Message {
             words: text
                 .split(' ')
                 .filter(|w| !w.is_empty())
-                .map(|w| Word::Text(w.to_owned()))
+                // System messages can have links too, e.g. the sub-only
+                // mode notice's subscribe link.
+                .map(words::text_or_link)
                 .collect(),
             text: text.to_owned(),
             badge_info: Vec::new(),
@@ -113,6 +129,10 @@ impl Message {
             is_action: false,
             reply_to: None,
             highlighted: false,
+            highlight_color: None,
+            show_in_mentions: false,
+            channel: String::new(),
+            whisper_to: None,
             disabled: false,
             deleted: false,
             disconnected_marker: false,

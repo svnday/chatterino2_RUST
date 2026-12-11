@@ -35,7 +35,8 @@ const USERS: [(&str, &str, &str); 6] = [
     ("Chatter", "#DAA520", ""),
 ];
 
-const LINES: [&str; 10] = [
+const LINES: [&str; 11] = [
+    "links: (chatterino.com/Download), and https://www.twitch.tv/forsen",
     "hello chat",
     "this is the Rust rebuild of Chatterino",
     "\u{1}ACTION waves\u{1}",
@@ -115,7 +116,7 @@ async fn main() {
                         ));
                     } else if let Some(channel) = line.strip_prefix("JOIN #") {
                         joined.insert(channel.to_owned());
-                        tokio::spawn(play(channel.to_owned(), out_tx.clone()));
+                        tokio::spawn(play(channel.to_owned(), nick.clone(), out_tx.clone()));
                     }
                 }
             }
@@ -123,7 +124,7 @@ async fn main() {
     }
 }
 
-async fn play(channel: String, out: tokio::sync::mpsc::UnboundedSender<String>) {
+async fn play(channel: String, nick: String, out: tokio::sync::mpsc::UnboundedSender<String>) {
     let send = |line: String| out.send(line).is_ok();
     send(format!(
         "@room-id=1;slow=0;subs-only=0;emote-only=0 :tmi.twitch.tv ROOMSTATE #{channel}"
@@ -139,6 +140,22 @@ async fn play(channel: String, out: tokio::sync::mpsc::UnboundedSender<String>) 
             _ => "",
         };
         let ok = match i % 13 {
+            // Highlights: a mention, a first message, an announcement and
+            // a whisper (sent once, from the first channel joined).
+            1 => send(format!(
+                "@msg-id=announcement;msg-param-color=BLUE;system-msg=;display-name={name};login={login};color={color};badges={badges} :tmi.twitch.tv USERNOTICE #{channel} :Stream starts in 5 minutes!"
+            )),
+            3 => send(format!(
+                "@id=m{i};display-name={name};color={color};badges={badges};tmi-sent-ts={} :{login}!{login}@{login}.tmi.twitch.tv PRIVMSG #{channel} :@{nick} are you here?",
+                now_ms()
+            )),
+            7 => send(format!(
+                "@id=m{i};first-msg=1;display-name=NewViewer;color=#FF7F50;tmi-sent-ts={} :newviewer!newviewer@newviewer.tmi.twitch.tv PRIVMSG #{channel} :hello everyone, first time here",
+                now_ms()
+            )),
+            12 if i == 12 => send(format!(
+                "@display-name={name};color={color};badges= :{login}!{login}@{login}.tmi.twitch.tv WHISPER {nick} :psst, check your whispers"
+            )),
             5 => send(format!(
                 "@msg-id=resub;system-msg={name}\\ssubscribed\\sat\\sTier\\s1.\\sThey've\\ssubscribed\\sfor\\s7\\smonths!;display-name={name};login={login};color={color};badges={badges} :tmi.twitch.tv USERNOTICE #{channel} :7 months already"
             )),
