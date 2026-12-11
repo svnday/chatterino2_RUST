@@ -45,6 +45,9 @@ pub struct Message {
     pub deleted: bool,
     /// The "disconnected" line, replaced by "reconnected" on reconnect.
     pub disconnected_marker: bool,
+    /// Loaded from the recent-messages API (`MessageFlag::RecentMessage`);
+    /// drawn faded like disabled messages (`fadeMessageHistory`).
+    pub history: bool,
 }
 
 impl Message {
@@ -84,6 +87,7 @@ impl Message {
             disabled: false,
             deleted: false,
             disconnected_marker: false,
+            history: false,
         }
     }
 
@@ -112,6 +116,7 @@ impl Message {
             disabled: false,
             deleted: false,
             disconnected_marker: false,
+            history: false,
         }
     }
 }
