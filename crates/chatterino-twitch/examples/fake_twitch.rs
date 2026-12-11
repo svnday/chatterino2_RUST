@@ -64,6 +64,8 @@ async fn main() {
                         let _ = out_tx.send(format!(":tmi.twitch.tv 001 {nick} :Welcome, GLHF!"));
                     } else if let Some(pong) = line.strip_prefix("PING ") {
                         let _ = out_tx.send(format!("PONG {pong}"));
+                    } else if line.contains("PRIVMSG") {
+                        println!("received: {line}");
                     } else if let Some(channel) = line.strip_prefix("JOIN #") {
                         tokio::spawn(play(channel.to_owned(), out_tx.clone()));
                     }

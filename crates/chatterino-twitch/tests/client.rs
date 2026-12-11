@@ -235,3 +235,27 @@ fn parses_validate_response() {
     assert!(info.can_chat());
     assert_eq!(info.expires_in, Some(5_520_838));
 }
+
+#[tokio::test]
+async fn sends_the_whole_message() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let creds = Credentials::OAuth {
+        login: "me".into(),
+        token: "abc".into(),
+    };
+    let (client, mut events) = TwitchClient::connect(config(&listener, creds));
+    let mut ws = accept(&listener).await;
+    expect_line(&mut ws, "NICK").await;
+    send(&mut ws, ":tmi.twitch.tv 001 me :Welcome").await;
+    next_event(&mut events).await;
+    for text in [
+        "testing rust chatterino build @iDIni OkayChamp",
+        "OkayChamp",
+        "a :colon in the middle",
+    ] {
+        client.send_message("chan", text).unwrap();
+        let line = expect_line(&mut ws, "PRIVMSG").await;
+        let parsed = chatterino_twitch::irc::IrcMessage::parse(&line).unwrap();
+        assert_eq!(parsed.trailing(), Some(text), "sent line: {line}");
+    }
+}
