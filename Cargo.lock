@@ -711,6 +711,7 @@ dependencies = [
  "arboard",
  "chatterino-core",
  "chatterino-helix",
+ "chatterino-liveupdates",
  "chatterino-providers",
  "chatterino-settings",
  "chatterino-twitch",
@@ -742,11 +743,13 @@ dependencies = [
 name = "chatterino-core"
 version = "0.1.0"
 dependencies = [
+ "chatterino-helix",
  "chatterino-providers",
  "chatterino-twitch",
  "chrono",
  "fancy-regex",
  "fastrand",
+ "regex",
  "serde",
  "serde_json",
 ]
@@ -769,6 +772,18 @@ name = "chatterino-irc"
 version = "0.1.0"
 dependencies = [
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "chatterino-liveupdates"
+version = "0.1.0"
+dependencies = [
+ "chatterino-twitch",
+ "futures-util",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
 ]
 
 [[package]]

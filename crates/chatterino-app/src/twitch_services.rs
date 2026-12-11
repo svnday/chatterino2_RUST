@@ -1,0 +1,610 @@
+//! Background Twitch services: live status polling, recent-messages
+//! history, and BetterTTV/7TV live emote updates.
+//!
+//! Ported from `controllers/twitch/LiveController.cpp` (poll every 30 s,
+//! new channels within 1 s, 100 per request), `TwitchChannel::roomIdChanged`
+//! / `setRoomId` (history, live status, `joinBttvChannel`,
+//! `listenSevenTVCosmetics`), `TwitchIrcServer::initEventAPIs` (routing
+//! live updates to channels) and `recentmessages::load`.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+
+use chatterino_core::ChatState;
+use chatterino_core::recent_messages::{self, HistoryRequest};
+use chatterino_helix::{ChannelInfo, Helix, Stream};
+use chatterino_liveupdates::{BttvLiveUpdates, SeventvEventApi, bttv, seventv};
+use chatterino_providers::seventv as seventv_emotes;
+use chatterino_providers::{EmoteMap, bttv as bttv_emotes};
+use chatterino_settings::{Settings, keys};
+use chatterino_twitch::{ClientEvent, TwitchEvent};
+use chrono::{Local, Utc};
+use eframe::egui;
+use tokio::runtime::Handle;
+
+/// `TwitchLiveController::REFRESH_INTERVAL`.
+const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+/// `IMMEDIATE_REQUEST_INTERVAL`.
+const IMMEDIATE_REQUEST_INTERVAL: Duration = Duration::from_secs(1);
+/// `BATCH_SIZE`.
+const BATCH_SIZE: usize = 100;
+
+/// `messageHistoryUrl` (empty: the default API), `twitchMessageHistoryLimit`
+/// and `loadTwitchMessageHistoryOnConnect`.
+struct HistorySettings {
+    url: Option<String>,
+    limit: usize,
+    load: bool,
+}
+
+impl HistorySettings {
+    fn from(settings: &Settings) -> Self {
+        let url = settings.get(&keys::MESSAGE_HISTORY_URL);
+        Self {
+            url: (!url.trim().is_empty()).then_some(url),
+            limit: usize::try_from(settings.get(&keys::TWITCH_MESSAGE_HISTORY_LIMIT))
+                .unwrap_or(recent_messages::DEFAULT_LIMIT),
+            load: settings.get(&keys::LOAD_TWITCH_MESSAGE_HISTORY_ON_CONNECT),
+        }
+    }
+}
+
+enum Update {
+    Streams {
+        batch: Vec<String>,
+        streams: Vec<Stream>,
+    },
+    Channels(Vec<ChannelInfo>),
+    History {
+        channel: String,
+        reconnect: bool,
+        result: Result<String, String>,
+    },
+    SeventvInfo {
+        channel: String,
+        info: seventv_emotes::ChannelInfo,
+    },
+    EmoteSet {
+        user_id: String,
+        actor: String,
+        result: Result<(EmoteMap, String), String>,
+    },
+    Bttv(bttv::Event),
+    Seventv(seventv::Event),
+}
+
+struct LiveChannel {
+    channel: String,
+    was_checked: bool,
+}
+
+pub struct TwitchServices {
+    runtime: Handle,
+    http: reqwest::Client,
+    helix: Helix,
+    ctx: egui::Context,
+    tx: Sender<Update>,
+    rx: Receiver<Update>,
+    /// Channels by room ID (`TwitchLiveController::channels`).
+    live: HashMap<String, LiveChannel>,
+    immediate: HashSet<String>,
+    next_refresh: Instant,
+    next_immediate: Instant,
+    bttv: Option<BttvLiveUpdates>,
+    seventv: Option<SeventvEventApi>,
+    /// 7TV user and emote set of each channel (`seventvUserID_` etc.).
+    seventv_channels: HashMap<String, seventv_emotes::ChannelInfo>,
+    /// Our user ID, for BTTV's `broadcast_me`; empty when anonymous.
+    user_id: String,
+}
+
+impl TwitchServices {
+    pub fn new(
+        runtime: Handle,
+        http: reqwest::Client,
+        helix: Helix,
+        ctx: egui::Context,
+        settings: &Settings,
+    ) -> Self {
+        let (tx, rx) = channel();
+        let _guard = runtime.enter();
+        let bttv = settings.get(&keys::ENABLE_BTTV_LIVE_UPDATES).then(|| {
+            let (bttv, events) = BttvLiveUpdates::start(&liveupdates_url(bttv::URL));
+            forward(&runtime, events, tx.clone(), ctx.clone(), Update::Bttv);
+            bttv
+        });
+        let seventv = settings.get(&keys::ENABLE_SEVEN_TV_EVENT_API).then(|| {
+            let (api, events) = SeventvEventApi::start(&liveupdates_url(seventv::URL));
+            forward(&runtime, events, tx.clone(), ctx.clone(), Update::Seventv);
+            api
+        });
+        let now = Instant::now();
+        Self {
+            runtime,
+            http,
+            helix,
+            ctx,
+            tx,
+            rx,
+            live: HashMap::new(),
+            immediate: HashSet::new(),
+            next_refresh: now + REFRESH_INTERVAL,
+            next_immediate: now + IMMEDIATE_REQUEST_INTERVAL,
+            bttv,
+            seventv,
+            seventv_channels: HashMap::new(),
+            user_id: String::new(),
+        }
+    }
+
+    pub fn set_user_id(&mut self, user_id: &str) {
+        self.user_id = user_id.to_owned();
+    }
+
+    /// Call with every client event before it is applied to `state`.
+    pub fn on_event(&mut self, event: &ClientEvent, state: &mut ChatState, settings: &Settings) {
+        let history = HistorySettings::from(settings);
+        match event {
+            // TwitchChannel::setRoomId -> roomIdChanged
+            ClientEvent::Event(TwitchEvent::RoomState(room)) => {
+                let Some(room_id) = room.room_id.as_deref() else {
+                    return;
+                };
+                let Some(channel) = state.channel_mut(&room.channel) else {
+                    return;
+                };
+                if channel.room_state.room_id.as_deref() == Some(room_id) {
+                    return;
+                }
+                if history.load
+                    && let Some(req) = channel.recent_messages_request(
+                        history.url.as_deref(),
+                        history.limit,
+                        Utc::now(),
+                    )
+                {
+                    self.load_history(&room.channel, req);
+                }
+                self.room_id_changed(&room.channel, room_id);
+            }
+            // TwitchIrcServer::onDisconnected -> markDisconnected
+            ClientEvent::Disconnected { .. } => {
+                for channel in &mut state.channels {
+                    channel.mark_disconnected();
+                }
+            }
+            // The channels are joined again: fill the gap.
+            ClientEvent::Connected { .. } => {
+                for channel in &mut state.channels {
+                    if !history.load {
+                        break;
+                    }
+                    if let Some(req) = channel.reconnect_messages_request(
+                        history.url.as_deref(),
+                        history.limit,
+                        Utc::now(),
+                    ) {
+                        let name = channel.name.clone();
+                        self.load_history(&name, req);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `roomIdChanged`: live status, BTTV and 7TV subscriptions.
+    fn room_id_changed(&mut self, channel: &str, room_id: &str) {
+        // TwitchLiveController::add
+        self.live.insert(
+            room_id.to_owned(),
+            LiveChannel {
+                channel: channel.to_owned(),
+                was_checked: false,
+            },
+        );
+        self.immediate.insert(room_id.to_owned());
+        if let Some(bttv) = &self.bttv {
+            bttv.join_channel(room_id, &self.user_id);
+        }
+        if let Some(api) = &self.seventv {
+            api.subscribe_twitch_channel(room_id);
+            // updateSeventvData, once the channel's 7TV user is known.
+            let (http, tx, ctx) = (self.http.clone(), self.tx.clone(), self.ctx.clone());
+            let (channel, room_id) = (channel.to_owned(), room_id.to_owned());
+            self.runtime.spawn(async move {
+                match seventv_emotes::fetch_channel_info(&http, &room_id).await {
+                    Ok(Some(info)) => {
+                        let _ = tx.send(Update::SeventvInfo { channel, info });
+                        ctx.request_repaint();
+                    }
+                    Ok(None) => {}
+                    Err(err) => tracing::debug!(%err, "no 7TV user for {channel}"),
+                }
+            });
+        }
+    }
+
+    /// `recentmessages::load`.
+    fn load_history(&self, channel: &str, req: HistoryRequest) {
+        let (http, tx, ctx) = (self.http.clone(), self.tx.clone(), self.ctx.clone());
+        let channel = channel.to_owned();
+        self.runtime.spawn(async move {
+            if req.jitter {
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.subsec_nanos());
+                tokio::time::sleep(Duration::from_millis(u64::from(nanos % 100))).await;
+            }
+            let url = chatterino_providers::resolve_url(&req.url);
+            let result = async {
+                let response = http.get(url).send().await.map_err(|e| e.to_string())?;
+                let status = response.status();
+                if !status.is_success() {
+                    return Err(status.as_u16().to_string());
+                }
+                response.text().await.map_err(|e| e.to_string())
+            }
+            .await;
+            let _ = tx.send(Update::History {
+                channel,
+                reconnect: req.reconnect,
+                result,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    /// `TwitchLiveController::request`: streams and channel info for
+    /// these room IDs, in batches.
+    fn request_live(&self, ids: Vec<String>) {
+        if ids.is_empty() || !self.helix.has_credentials() {
+            return;
+        }
+        for batch in ids.chunks(BATCH_SIZE) {
+            let batch = batch.to_vec();
+            let (helix, tx, ctx) = (self.helix.clone(), self.tx.clone(), self.ctx.clone());
+            self.runtime.spawn(async move {
+                let refs: Vec<&str> = batch.iter().map(String::as_str).collect();
+                match helix.fetch_streams(&refs, &[]).await {
+                    Ok(streams) => {
+                        let _ = tx.send(Update::Streams {
+                            batch: batch.clone(),
+                            streams,
+                        });
+                    }
+                    Err(err) => tracing::warn!(%err, "Failed stream check request"),
+                }
+                match helix.fetch_channels(&refs).await {
+                    Ok(channels) => {
+                        let _ = tx.send(Update::Channels(channels));
+                    }
+                    Err(err) => tracing::warn!(%err, "Failed stream check request"),
+                }
+                ctx.request_repaint();
+            });
+        }
+    }
+
+    /// Runs timers and applies finished work. Call once per frame.
+    pub fn poll(&mut self, state: &mut ChatState) {
+        let now = Instant::now();
+        // Forget channels that were closed.
+        self.live.retain(|_, c| state.channel(&c.channel).is_some());
+        if now >= self.next_immediate {
+            self.next_immediate = now + IMMEDIATE_REQUEST_INTERVAL;
+            let ids: Vec<String> = self.immediate.drain().collect();
+            self.request_live(ids);
+        }
+        if now >= self.next_refresh {
+            self.next_refresh = now + REFRESH_INTERVAL;
+            let ids: Vec<String> = self.live.keys().cloned().collect();
+            self.request_live(ids);
+        }
+        let wake = self.next_immediate.min(self.next_refresh);
+        self.ctx
+            .request_repaint_after(wake.saturating_duration_since(now));
+
+        while let Ok(update) = self.rx.try_recv() {
+            self.apply(update, state);
+        }
+    }
+
+    fn apply(&mut self, update: Update, state: &mut ChatState) {
+        match update {
+            Update::Streams { batch, streams } => {
+                for id in batch {
+                    let Some(live) = self.live.get_mut(&id) else {
+                        continue;
+                    };
+                    let stream = streams.iter().find(|s| s.user_id == id);
+                    if let Some(channel) = state.channel_mut(&live.channel) {
+                        // The first check doesn't notify (isInitialUpdate);
+                        // notifications are not ported yet.
+                        channel.update_stream_status(stream, Utc::now());
+                        live.was_checked = true;
+                    }
+                }
+            }
+            Update::Channels(channels) => {
+                for info in channels {
+                    let Some(live) = self.live.get(&info.user_id) else {
+                        continue;
+                    };
+                    if let Some(channel) = state.channel_mut(&live.channel) {
+                        channel.update_stream_title(&info.title);
+                        channel.update_display_name(&info.name);
+                    }
+                }
+            }
+            Update::History {
+                channel,
+                reconnect,
+                result,
+            } => self.apply_history(state, &channel, reconnect, result),
+            Update::SeventvInfo { channel, info } => {
+                if let Some(api) = &self.seventv {
+                    api.subscribe_user(&info.user_id, &info.emote_set_id);
+                }
+                self.seventv_channels.insert(channel, info);
+            }
+            Update::EmoteSet {
+                user_id,
+                actor,
+                result,
+            } => {
+                for (name, info) in &self.seventv_channels {
+                    if info.user_id != user_id {
+                        continue;
+                    }
+                    let Some(channel) = state.channel_mut(name) else {
+                        continue;
+                    };
+                    match &result {
+                        Ok((emotes, set_name)) => {
+                            channel.seventv_emote_set_switched(&actor, set_name, emotes.clone());
+                        }
+                        Err(reason) => {
+                            channel.emotes.seventv = std::sync::Arc::default();
+                            channel.push(chatterino_core::Message::system(&format!(
+                                "Failed updating 7TV emote set ({reason})."
+                            )));
+                        }
+                    }
+                }
+            }
+            Update::Bttv(event) => self.apply_bttv(state, event),
+            Update::Seventv(event) => self.apply_seventv(state, event),
+        }
+    }
+
+    /// The `onLoaded`/`onError` callbacks of `loadRecentMessages` and
+    /// `loadRecentMessagesReconnect`.
+    fn apply_history(
+        &self,
+        state: &mut ChatState,
+        name: &str,
+        reconnect: bool,
+        result: Result<String, String>,
+    ) {
+        let Some(channel) = state.channel_mut(name) else {
+            return;
+        };
+        channel.history.loading = false;
+        let body = match result {
+            Ok(body) => body,
+            Err(err) => {
+                channel.push(chatterino_core::Message::system(&format!(
+                    "Message history service unavailable (Error: {err})"
+                )));
+                return;
+            }
+        };
+        let parsed = recent_messages::parse(&body).unwrap_or_default();
+        let Some(messages) = state.build_recent_messages(name, &parsed.messages) else {
+            return;
+        };
+        if !reconnect {
+            state.add_history_mentions(&messages);
+        }
+        let Some(channel) = state.channel_mut(name) else {
+            return;
+        };
+        if parsed.error_code.as_deref() == Some("channel_not_joined") && !messages.is_empty() {
+            channel.push(chatterino_core::Message::system(
+                "Message history service recovering, there may be gaps in the message history.",
+            ));
+        }
+        if reconnect {
+            channel.fill_in_missing_messages(messages);
+        } else {
+            channel.add_messages_at_start(messages);
+        }
+    }
+
+    /// `TwitchIrcServer::initEventAPIs`, BTTV part.
+    fn apply_bttv(&self, state: &mut ChatState, event: bttv::Event) {
+        let now = Local::now();
+        let channels_for = |state: &mut ChatState, room_id: &str| -> Vec<String> {
+            state
+                .channels
+                .iter()
+                .filter(|c| c.room_state.room_id.as_deref() == Some(room_id))
+                .map(|c| c.name.clone())
+                .collect()
+        };
+        match event {
+            bttv::Event::EmoteAdded { channel_id, emote } => {
+                for name in channels_for(state, &channel_id) {
+                    let Some(channel) = state.channel_mut(&name) else {
+                        continue;
+                    };
+                    let display = channel.localized_name();
+                    if let Ok(emote) = bttv_emotes::parse_live_emote(&emote, &display) {
+                        channel.add_bttv_emote(emote, now);
+                    }
+                }
+            }
+            bttv::Event::EmoteUpdated { channel_id, emote } => {
+                let id = emote
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_owned();
+                for name in channels_for(state, &channel_id) {
+                    let Some(channel) = state.channel_mut(&name) else {
+                        continue;
+                    };
+                    let display = channel.localized_name();
+                    channel.update_bttv_emote(&id, |old| {
+                        bttv_emotes::update_live_emote(old, &emote, &display)
+                    });
+                }
+            }
+            bttv::Event::EmoteRemoved {
+                channel_id,
+                emote_id,
+            } => {
+                for name in channels_for(state, &channel_id) {
+                    if let Some(channel) = state.channel_mut(&name) {
+                        channel.remove_bttv_emote(&emote_id, now);
+                    }
+                }
+            }
+            // BTTV badges aren't drawn yet.
+            bttv::Event::UserBadge { .. } => {}
+        }
+    }
+
+    /// `TwitchIrcServer::initEventAPIs`, 7TV part: emote set events go to
+    /// every channel using that set.
+    fn apply_seventv(&mut self, state: &mut ChatState, event: seventv::Event) {
+        let now = Local::now();
+        let channels_with_set = |set: &str| -> Vec<String> {
+            self.seventv_channels
+                .iter()
+                .filter(|(_, i)| i.emote_set_id == set)
+                .map(|(n, _)| n.clone())
+                .collect()
+        };
+        match event {
+            seventv::Event::EmoteAdded {
+                emote_set_id,
+                actor_name,
+                emote,
+            } => {
+                for name in channels_with_set(&emote_set_id) {
+                    if let Some(channel) = state.channel_mut(&name) {
+                        channel.add_seventv_emote(
+                            seventv_emotes::parse_active_emote(&emote),
+                            &actor_name,
+                            now,
+                        );
+                    }
+                }
+            }
+            seventv::Event::EmoteUpdated {
+                emote_set_id,
+                actor_name,
+                emote_id,
+                old_emote_name,
+                emote_name,
+            } => {
+                for name in channels_with_set(&emote_set_id) {
+                    if let Some(channel) = state.channel_mut(&name) {
+                        channel.update_seventv_emote(
+                            &emote_id,
+                            &old_emote_name,
+                            &emote_name,
+                            &actor_name,
+                            seventv_emotes::renamed,
+                        );
+                    }
+                }
+            }
+            seventv::Event::EmoteRemoved {
+                emote_set_id,
+                actor_name,
+                emote_id,
+                emote_name,
+            } => {
+                for name in channels_with_set(&emote_set_id) {
+                    if let Some(channel) = state.channel_mut(&name) {
+                        channel.remove_seventv_emote(&emote_id, &emote_name, &actor_name, now);
+                    }
+                }
+            }
+            // TwitchChannel::updateSeventvUser
+            seventv::Event::UserConnectionUpdated {
+                user_id,
+                actor_name,
+                emote_set_id,
+                connection_index,
+                ..
+            } => {
+                let mut affected = false;
+                for info in self.seventv_channels.values_mut() {
+                    if info.user_id == user_id && info.twitch_connection_index == connection_index {
+                        info.emote_set_id.clone_from(&emote_set_id);
+                        affected = true;
+                    }
+                }
+                if !affected {
+                    return;
+                }
+                if let Some(api) = &self.seventv {
+                    api.subscribe_user(&user_id, &emote_set_id);
+                }
+                let (http, tx, ctx) = (self.http.clone(), self.tx.clone(), self.ctx.clone());
+                self.runtime.spawn(async move {
+                    let result = seventv_emotes::fetch_emote_set(&http, &emote_set_id)
+                        .await
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(Update::EmoteSet {
+                        user_id,
+                        actor: actor_name,
+                        result,
+                    });
+                    ctx.request_repaint();
+                });
+            }
+            // 7TV badges and paints aren't drawn yet.
+            seventv::Event::CosmeticCreated { .. }
+            | seventv::Event::EntitlementCreated { .. }
+            | seventv::Event::EntitlementDeleted { .. } => {}
+        }
+    }
+}
+
+/// `wss://host/path` through `CHATTERINO_MIRROR` (as `ws://mirror/host/path`)
+/// for offline testing.
+fn liveupdates_url(url: &str) -> String {
+    let https = url.replacen("wss://", "https://", 1);
+    let resolved = chatterino_providers::resolve_url(&https);
+    if resolved == https {
+        url.to_owned()
+    } else {
+        resolved
+            .replacen("http://", "ws://", 1)
+            .replacen("https://", "wss://", 1)
+    }
+}
+
+/// Forwards a live updates channel to the UI thread.
+fn forward<E: Send + 'static>(
+    runtime: &Handle,
+    mut events: tokio::sync::mpsc::UnboundedReceiver<E>,
+    tx: Sender<Update>,
+    ctx: egui::Context,
+    wrap: fn(E) -> Update,
+) {
+    runtime.spawn(async move {
+        while let Some(event) = events.recv().await {
+            if tx.send(wrap(event)).is_err() {
+                break;
+            }
+            ctx.request_repaint();
+        }
+    });
+}

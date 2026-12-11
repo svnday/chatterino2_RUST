@@ -13,6 +13,7 @@ repository = "https://github.com/svnday/chatterino2_RUST"
 chatterino-core = { path = "crates/chatterino-core" }
 chatterino-helix = { path = "crates/chatterino-helix" }
 chatterino-irc = { path = "crates/chatterino-irc" }
+chatterino-liveupdates = { path = "crates/chatterino-liveupdates" }
 chatterino-providers = { path = "crates/chatterino-providers" }
 chatterino-settings = { path = "crates/chatterino-settings" }
 chatterino-twitch = { path = "crates/chatterino-twitch" }
@@ -26,6 +27,7 @@ fastrand = "2"
 # Emote and badge images: PNG and JPEG, plus animated GIF and WebP.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 keyring = "4"
+regex = "1"
 # Native folder picker ("Choose cache path").
 rfd = "0.18"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "http2"] }

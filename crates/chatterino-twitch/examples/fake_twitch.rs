@@ -204,6 +204,28 @@ mod mirror {
         )
     }
 
+    /// Two hours and five minutes ago, as RFC 3339.
+    fn started_at() -> String {
+        let secs = super::now_ms() / 1000 - 7_500;
+        let (days, rem) = (secs / 86_400, secs % 86_400);
+        // Civil date from days since the epoch (Howard Hinnant's algorithm).
+        let z = days as i64 + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let y = yoe + era * 400 + i64::from(m <= 2);
+        format!(
+            "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+            rem / 3600,
+            rem % 3600 / 60,
+            rem % 60
+        )
+    }
+
     /// The body and content type for a mirrored URL path.
     fn respond(path: &str) -> Option<(Vec<u8>, &'static str)> {
         let json = |s: String| Some((s.into_bytes(), "application/json"));
@@ -222,11 +244,42 @@ mod mirror {
                 seventv("raintime", "RainTime", 1, 28)
             )),
             "/7tv.io/v3/users/twitch/1" => json(format!(
-                r#"{{"emote_set":{{"emotes":[{},{}]}}}}"#,
+                r#"{{"user":{{"id":"7tvuser","connections":[{{"platform":"TWITCH","id":"1"}}]}},"emote_set":{{"id":"set1","name":"Main","emotes":[{},{}]}}}}"#,
                 seventv("okaychamp", "OkayChamp", 0, 28),
                 seventv("wide", "wideSpeedLaugh3", 0, 84)
             )),
-            p if p.starts_with("/api.") || p.starts_with("/7tv.io/") => None,
+            // Helix (`TwitchLiveController`): channel 1 is live.
+            p if p.starts_with("/api.twitch.tv/helix/streams?") => json(if p.contains("user_id=1") {
+                format!(
+                    r#"{{"data":[{{"id":"s1","user_id":"1","user_login":"pajlada","user_name":"Pajlada","game_id":"509658","game_name":"Just Chatting","type":"live","title":"Rewriting Chatterino in Rust","viewer_count":1234,"started_at":"{}","language":"en","tags":[]}}]}}"#,
+                    started_at()
+                )
+            } else {
+                r#"{"data":[]}"#.into()
+            }),
+            p if p.starts_with("/api.twitch.tv/helix/channels?") => json(
+                r#"{"data":[{"broadcaster_id":"1","broadcaster_login":"pajlada","broadcaster_name":"Pajlada","broadcaster_language":"en","game_id":"509658","game_name":"Just Chatting","title":"Rewriting Chatterino in Rust","delay":0}]}"#.into(),
+            ),
+            // recent-messages.robotty.de: a few older messages.
+            p if p.starts_with("/recent-messages.robotty.de/api/v2/recent-messages/") => {
+                let channel = p
+                    .trim_start_matches("/recent-messages.robotty.de/api/v2/recent-messages/")
+                    .split('?')
+                    .next()
+                    .unwrap_or_default();
+                let ts = super::now_ms() - 3_600_000;
+                let lines: Vec<String> = (0..3)
+                    .map(|i| {
+                        format!(
+                            "@historical=1;rm-received-ts={};id=h{i};display-name=Chatter;color=#DAA520;tmi-sent-ts={} :chatter!chatter@chatter.tmi.twitch.tv PRIVMSG #{channel} :message from before you joined #{i}",
+                            ts + i * 60_000,
+                            ts + i * 60_000
+                        )
+                    })
+                    .collect();
+                json(serde_json::json!({ "messages": lines, "error": null }).to_string())
+            }
+            p if p.starts_with("/api.") || p.starts_with("/7tv.io/") || p.starts_with("/sockets.") || p.starts_with("/events.") => None,
             p => Some((draw(p), "image/png")),
         }
     }

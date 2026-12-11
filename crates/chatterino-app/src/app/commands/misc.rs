@@ -1,0 +1,265 @@
+//! Ported from `controllers/commands/builtin/Misc.cpp`.
+//!
+//! Not ported here yet, because what they open doesn't exist yet: `/user`
+//! and `/usercard` (user card), `/uptime` and `/marker` (live status),
+//! `/clip`, `/settitle`, `/setgame`, `/streamlink`, `/popup`.
+
+use chatterino_core::commands::strip_channel_name;
+use chatterino_twitch::irc::IrcMessage;
+use chatterino_twitch::{ClientEvent, TwitchEvent};
+
+use super::CommandContext;
+use crate::app::ChatterinoApp;
+
+const FOLLOW_REMOVED: &str = "Twitch has removed the ability to follow users through \
+third-party applications. For more information, see \
+https://github.com/Chatterino/chatterino2/issues/3076";
+const UNFOLLOW_REMOVED: &str = "Twitch has removed the ability to unfollow users through \
+third-party applications. For more information, see \
+https://github.com/Chatterino/chatterino2/issues/3076";
+
+pub fn follow(app: &mut ChatterinoApp, ctx: &CommandContext) -> String {
+    app.add_system_message(&ctx.channel, FOLLOW_REMOVED);
+    String::new()
+}
+
+pub fn unfollow(app: &mut ChatterinoApp, ctx: &CommandContext) -> String {
+    app.add_system_message(&ctx.channel, UNFOLLOW_REMOVED);
+    String::new()
+}
+
+/// The first argument, or the current channel's name. `None` (after showing
+/// `usage`) when there is neither.
+fn target_or_current(app: &mut ChatterinoApp, ctx: &CommandContext, usage: &str) -> Option<String> {
+    let target = match ctx.words.get(1) {
+        Some(t) => t.clone(),
+        None if !ctx.channel.is_empty() => ctx.channel.clone(),
+        None => {
+            app.add_system_message(&ctx.channel, usage);
+            return None;
+        }
+    };
+    Some(strip_channel_name(&target).to_owned())
+}
+
+fn open_link(app: &mut ChatterinoApp, channel: &str, url: &str) {
+    if webbrowser::open(url).is_err() {
+        app.add_system_message(channel, "Could not open URL.");
+    }
+}
+
+pub fn requests(app: &mut ChatterinoApp, ctx: &CommandContext) -> String {
+    const USAGE: &str = "Usage: /requests [channel]. You can also use the command without \
+arguments in any Twitch channel to open its channel points requests queue. Only the \
+broadcaster and moderators have permission to view the queue.";
+    if let Some(target) = target_or_current(app, ctx, USAGE) {
+        open_link(
+            app,
+            &ctx.channel,
+            &format!("https://www.twitch.tv/popout/{target}/reward-queue"),
+        );
+    }
+    String::new()
+}
+
+pub fn lowtrust(app: &mut ChatterinoApp, ctx: &CommandContext) -> String {
+    const USAGE: &str = "Usage: /lowtrust [channel]. You can also use the command without \
+arguments in any Twitch channel to open its suspicious user activity feed. Only the \
+broadcaster and moderators have permission to view this feed.";
+    if let Some(target) = target_or_current(app, ctx, USAGE) {
+        open_link(
+            app,
+            &ctx.channel,
+            &format!("https://www.twitch.tv/popout/moderator/{target}/low-trust-users"),
+        );
+    }
+    String::new()
+}
+
+pub fn popout(app: &mut ChatterinoApp, ctx: &CommandContext) -> String {
+    const USAGE: &str = "Usage: /popout <channel>. You can also use the command without \
+arguments in any Twitch channel to open its popout chat.";
+    if let Some(target) = target_or_current(app, ctx, USAGE) {
+        open_link(
+            app,
+            &ctx.channel,
+            &format!("https://www.twitch.tv/popout/{target}/chat?popout="),
+        );
+    }
+    String::new()
+}
+
+/// Clears the split's view, leaving the channel and other splits alone.
+pub fn clearmessages(app: &mut ChatterinoApp, ctx: &CommandContext) -> String {
+    if let Some(channel) = app.state.channel(&ctx.channel) {
+        app.chat_view.clear_messages(ctx.split, channel);
+    }
+    String::new()
+}
+
+/// What `/openurl` was asked to do.
+#[derive(Debug, PartialEq, Eq)]
+enum OpenUrl {
+    Usage,
+    Conflict,
+    Open { url: String, private: Option<bool> },
+}
+
+/// Parses `/openurl <URL> [--private|--incognito|--no-private|--no-incognito]`
+/// like the C++ `QCommandLineParser` setup: options may come anywhere until
+/// the first positional argument; everything after it is the URL.
+fn parse_open_url(words: &[String]) -> OpenUrl {
+    let mut force_private = false;
+    let mut force_normal = false;
+    let mut positional: Vec<&str> = Vec::new();
+    for word in words.iter().skip(1) {
+        if positional.is_empty() {
+            match word.as_str() {
+                "--private" | "--incognito" => {
+                    force_private = true;
+                    continue;
+                }
+                "--no-private" | "--no-incognito" => {
+                    force_normal = true;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        positional.push(word);
+    }
+    if positional.is_empty() {
+        return OpenUrl::Usage;
+    }
+    if force_private && force_normal {
+        return OpenUrl::Conflict;
+    }
+    let url = from_user_input(&positional.join(" "));
+    let private = if force_normal {
+        Some(false)
+    } else if force_private {
+        Some(true)
+    } else {
+        None
+    };
+    OpenUrl::Open { url, private }
+}
+
+/// A small `QUrl::fromUserInput`: text without a scheme is taken as an
+/// http address.
+fn from_user_input(text: &str) -> String {
+    let text = text.trim();
+    let has_scheme = text.split_once(':').is_some_and(|(scheme, _)| {
+        !scheme.is_empty()
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+            && text.contains("://")
+    });
+    if has_scheme {
+        text.to_owned()
+    } else {
+        format!("http://{text}")
+    }
+}
+
+/// `/openurl`. Opening in a private window needs the incognito browser
+/// detection from `util/IncognitoBrowser.cpp`, which isn't ported yet, so
+/// links open normally for now (as C++ does where that isn't supported).
+pub fn open_url(app: &mut ChatterinoApp, ctx: &CommandContext) -> String {
+    match parse_open_url(&ctx.words) {
+        OpenUrl::Usage => app.add_system_message(
+            &ctx.channel,
+            "Usage: /openurl <URL> [--incognito/--no-incognito]",
+        ),
+        OpenUrl::Conflict => app.add_system_message(
+            &ctx.channel,
+            "Error: /openurl may only be called with --incognito or --no-incognito, not both at the same time.",
+        ),
+        OpenUrl::Open { url, private: _ } => {
+            open_link(app, &ctx.channel, &url);
+        }
+    }
+    String::new()
+}
+
+/// `/raw <irc line>` sends a raw IRC line on the write connection.
+pub fn send_raw_message(app: &mut ChatterinoApp, ctx: &CommandContext) -> String {
+    let line = ctx.words[1..].join(" ");
+    match IrcMessage::parse(&line) {
+        Ok(msg) => {
+            if let Err(err) = app.client.send_raw(msg) {
+                app.add_system_message(&ctx.channel, &format!("Could not send: {err}"));
+            }
+        }
+        Err(err) => app.add_system_message(&ctx.channel, &format!("Invalid IRC message: {err}")),
+    }
+    String::new()
+}
+
+/// `/fakemsg <irc line>` (debug builds only) handles raw IRC text as if
+/// Twitch had sent it.
+#[cfg(debug_assertions)]
+pub fn inject_fake_message(app: &mut ChatterinoApp, ctx: &CommandContext) -> String {
+    if ctx.words.len() < 2 {
+        app.add_system_message(
+            &ctx.channel,
+            "Usage: /fakemsg (raw irc text) - injects raw irc text as if it was a message received from TMI",
+        );
+        return String::new();
+    }
+    let line = ctx.words[1..].join(" ");
+    match IrcMessage::parse(&line) {
+        Ok(msg) => app
+            .state
+            .apply(&ClientEvent::Event(TwitchEvent::from_irc(msg))),
+        Err(err) => app.add_system_message(&ctx.channel, &format!("Invalid IRC message: {err}")),
+    }
+    String::new()
+}
+
+pub fn copy_to_clipboard(app: &mut ChatterinoApp, ctx: &CommandContext) -> String {
+    if ctx.words.len() < 2 {
+        app.add_system_message(
+            &ctx.channel,
+            "Usage: /copy <text> - copies provided text to clipboard.",
+        );
+        return String::new();
+    }
+    let text = ctx.words[1..].join(" ");
+    app.ctx.copy_text(text);
+    String::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words(text: &str) -> Vec<String> {
+        text.split(' ').map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn parses_openurl() {
+        assert_eq!(parse_open_url(&words("/openurl")), OpenUrl::Usage);
+        assert_eq!(parse_open_url(&words("/openurl --private")), OpenUrl::Usage);
+        assert_eq!(
+            parse_open_url(&words("/openurl --private --no-incognito x.com")),
+            OpenUrl::Conflict
+        );
+        assert_eq!(
+            parse_open_url(&words("/openurl https://twitch.tv/forsen --private")),
+            OpenUrl::Open {
+                url: "https://twitch.tv/forsen --private".into(),
+                private: None
+            }
+        );
+        assert_eq!(
+            parse_open_url(&words("/openurl --incognito twitch.tv/forsen")),
+            OpenUrl::Open {
+                url: "http://twitch.tv/forsen".into(),
+                private: Some(true)
+            }
+        );
+    }
+}

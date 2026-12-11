@@ -36,6 +36,9 @@ const TIMESTAMP_COLOR: Color32 = Color32::from_gray(120);
 const TEXT_COLOR: Color32 = Color32::from_gray(225);
 const SYSTEM_COLOR: Color32 = Color32::from_gray(150);
 const DISABLED_COLOR: Color32 = Color32::from_gray(95);
+/// The dark theme's `messages.disabled` (`#99191919`), drawn over faded
+/// history.
+const HISTORY_FADE_COLOR: Color32 = Color32::from_rgba_unmultiplied_const(0x19, 0x19, 0x19, 0x99);
 /// `messages.textColors.link` in the Dark theme.
 const LINK_COLOR: Color32 = Color32::from_rgb(0x42, 0x86, 0xF4);
 /// Stale layouts redone per frame outside the visible area.
@@ -155,13 +158,28 @@ struct Layout {
 pub struct ChatView {
     /// Laid-out messages by split, then by message seq.
     splits: HashMap<u64, HashMap<u64, Layout>>,
+    /// Per split, the first message seq still shown after `/clearmessages`.
+    cleared_before: HashMap<u64, u64>,
     menu: Option<MenuTarget>,
+    /// `fadeMessageHistory`: draw history from recent-messages faded.
+    pub fade_history: bool,
 }
 
 impl ChatView {
     /// Forgets the layouts of splits that were closed.
     pub fn retain(&mut self, splits: &std::collections::HashSet<u64>) {
         self.splits.retain(|id, _| splits.contains(id));
+        self.cleared_before.retain(|id, _| splits.contains(id));
+    }
+
+    /// Hides the messages a split shows now; new ones still appear
+    /// (`ChannelView::clearMessages`).
+    pub fn clear_messages(&mut self, split: u64, channel: &Channel) {
+        let next = channel.messages.back().map_or(0, |m| m.seq + 1);
+        self.cleared_before.insert(split, next);
+        if let Some(cache) = self.splits.get_mut(&split) {
+            cache.clear();
+        }
     }
 
     /// Draws the channel and returns what the user asked for by clicking.
@@ -176,6 +194,9 @@ impl ChatView {
     ) -> Vec<ChatAction> {
         let mut actions = Vec::new();
         let menu = &mut self.menu;
+        let cleared_before = self.cleared_before.get(&split).copied().unwrap_or(0);
+        let skip = channel.messages.partition_point(|m| m.seq < cleared_before);
+        let messages = channel.messages.range(skip..);
         let cache = self.splits.entry(split).or_default();
         // Forget messages that scrolled out of the history.
         if let Some(first) = channel.messages.front() {
@@ -210,8 +231,8 @@ impl ChatView {
                 // layouts keep their old height for a few frames.
                 let mut budget = RELAYOUT_BUDGET;
                 let mut top = 0.0;
-                let mut tops = Vec::with_capacity(channel.messages.len());
-                for msg in &channel.messages {
+                let mut tops = Vec::with_capacity(messages.len());
+                for msg in messages.clone() {
                     let redo = match cache.get(&msg.seq) {
                         None => true,
                         // A timeout or deletion changes how it looks right away.
@@ -250,7 +271,8 @@ impl ChatView {
                 // The message and element under the pointer.
                 let mut hovered: Option<(u64, Option<&Item>)> = None;
 
-                for (msg, msg_top) in channel.messages.iter().zip(tops) {
+                let fade_history = self.fade_history;
+                for (msg, msg_top) in messages.zip(tops) {
                     let layout = &cache[&msg.seq];
                     if msg_top + layout.height < viewport.min.y || msg_top > viewport.max.y {
                         continue;
@@ -309,6 +331,15 @@ impl ChatView {
                                 }
                             }
                         }
+                    }
+                    // MessageLayout::paint: history is covered with the
+                    // theme's `messages.disabled` color.
+                    if msg.history && fade_history {
+                        painter.rect_filled(
+                            Rect::from_min_size(origin, vec2(width, layout.height)),
+                            0.0,
+                            HISTORY_FADE_COLOR,
+                        );
                     }
                 }
                 if animated {
