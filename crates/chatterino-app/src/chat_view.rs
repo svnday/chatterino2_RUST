@@ -66,26 +66,33 @@ struct Layout {
 /// Per-channel layout caches.
 #[derive(Default)]
 pub struct ChatView {
-    channels: HashMap<String, HashMap<u64, Layout>>,
+    /// Laid-out messages by split, then by message seq.
+    splits: HashMap<u64, HashMap<u64, Layout>>,
 }
 
 impl ChatView {
+    /// Forgets the layouts of splits that were closed.
+    pub fn retain(&mut self, splits: &std::collections::HashSet<u64>) {
+        self.splits.retain(|id, _| splits.contains(id));
+    }
+
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
+        split: u64,
         channel: &Channel,
         images: &mut ImageStore,
         badges: &Badges,
         badge_generation: u64,
     ) {
-        let cache = self.channels.entry(channel.name.clone()).or_default();
+        let cache = self.splits.entry(split).or_default();
         // Forget messages that scrolled out of the history.
         if let Some(first) = channel.messages.front() {
             cache.retain(|seq, _| *seq >= first.seq);
         }
 
         egui::ScrollArea::vertical()
-            .id_salt(&channel.name)
+            .id_salt(("chat", split))
             .auto_shrink(false)
             .stick_to_bottom(true)
             .show_viewport(ui, |ui, viewport| {
