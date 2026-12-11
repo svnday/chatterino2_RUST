@@ -1,0 +1,25 @@
+//! Twitch chat for Chatterino: a self-reconnecting IRC-over-WebSocket client
+//! and typed events.
+//!
+//! ```no_run
+//! use chatterino_twitch::{ClientConfig, ClientEvent, TwitchClient, TwitchEvent};
+//!
+//! # async fn example() {
+//! let (client, mut events) = TwitchClient::connect(ClientConfig::default());
+//! client.join("pajlada").unwrap();
+//! while let Some(event) = events.recv().await {
+//!     if let ClientEvent::Event(TwitchEvent::Message(msg)) = event {
+//!         println!("{}: {}", msg.display_name, msg.text);
+//!     }
+//! }
+//! # }
+//! ```
+
+mod client;
+pub mod events;
+
+pub use chatterino_irc as irc;
+pub use client::{
+    ClientConfig, ClientError, ClientEvent, Credentials, TWITCH_IRC_URL, TwitchClient,
+};
+pub use events::{Badge, ChatMessage, Color, EmoteRange, RoomState, TwitchEvent, UserNotice};
