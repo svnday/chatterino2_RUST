@@ -19,6 +19,9 @@ use eframe::egui::{self, Color32, FontId, Galley, Pos2, Rect, Sense, Vec2, pos2,
 use crate::emotes::Badges;
 use crate::images::ImageStore;
 
+/// The `timestampFormat` setting's default, Qt `h:mm`: 24-hour, no leading
+/// zero on the hour.
+const TIMESTAMP_FORMAT: &str = "%-H:%M";
 const TEXT_SIZE: f32 = 13.0;
 const MARGIN_X: f32 = 8.0;
 const MARGIN_Y: f32 = 4.0;
@@ -349,7 +352,7 @@ impl LayoutCtx<'_> {
         let dim = msg.disabled;
         let text_color = if dim { DISABLED_COLOR } else { TEXT_COLOR };
 
-        let time = msg.time.format("%H:%M").to_string();
+        let time = msg.time.format(TIMESTAMP_FORMAT).to_string();
         self.text(&mut lines, &time, TIMESTAMP_COLOR, true);
 
         if msg.kind == MessageKind::System {
