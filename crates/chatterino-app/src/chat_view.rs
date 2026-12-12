@@ -170,12 +170,19 @@ impl Colors {
     }
 }
 
+/// Which messages a view shows, and a hash that changes when the answer
+/// may change (`ChannelView::shouldIncludeMessage`).
+pub type MessageFilter<'a> = (&'a dyn Fn(&Message) -> bool, u64);
+
 /// Per-channel layout caches.
 pub struct ChatView {
     /// Laid-out messages by split, then by message seq.
     splits: HashMap<u64, HashMap<u64, Layout>>,
     /// Per split, the first message seq still shown after `/clearmessages`.
     cleared_before: HashMap<u64, u64>,
+    /// Per split, channel filter results by message seq, and the filter
+    /// generation they were computed for.
+    filtered: HashMap<u64, (u64, HashMap<u64, bool>)>,
     menu: Option<MenuTarget>,
     /// `fadeMessageHistory`: draw history from recent-messages faded.
     pub fade_history: bool,
@@ -206,6 +213,7 @@ impl Default for ChatView {
         Self {
             splits: HashMap::new(),
             cleared_before: HashMap::new(),
+            filtered: HashMap::new(),
             menu: None,
             fade_history: false,
             colors: Colors::from_theme(&Theme::default()),
@@ -235,6 +243,7 @@ impl ChatView {
     pub fn retain(&mut self, splits: &std::collections::HashSet<u64>) {
         self.splits.retain(|id, _| splits.contains(id));
         self.cleared_before.retain(|id, _| splits.contains(id));
+        self.filtered.retain(|id, _| splits.contains(id));
     }
 
     /// Hides the messages a split shows now; new ones still appear
@@ -248,6 +257,10 @@ impl ChatView {
     }
 
     /// Draws the channel and returns what the user asked for by clicking.
+    /// `filter` is the split's channel filters
+    /// (`ChannelView::shouldIncludeMessage`) and a generation that changes
+    /// whenever the filters do.
+    #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -256,12 +269,32 @@ impl ChatView {
         images: &mut ImageStore,
         badges: &Badges,
         badge_generation: u64,
+        filter: Option<MessageFilter<'_>>,
     ) -> Vec<ChatAction> {
         let mut actions = Vec::new();
         let menu = &mut self.menu;
         let cleared_before = self.cleared_before.get(&split).copied().unwrap_or(0);
         let skip = channel.messages.partition_point(|m| m.seq < cleared_before);
-        let messages = channel.messages.range(skip..);
+        let all = channel.messages.range(skip..);
+        let messages: Vec<&Message> = match filter {
+            None => {
+                self.filtered.remove(&split);
+                all.collect()
+            }
+            Some((include, generation)) => {
+                let (seen, results) = self.filtered.entry(split).or_default();
+                if *seen != generation {
+                    *seen = generation;
+                    results.clear();
+                }
+                if let Some(first) = channel.messages.front() {
+                    results.retain(|seq, _| *seq >= first.seq);
+                }
+                all.filter(|m| *results.entry(m.seq).or_insert_with(|| include(m)))
+                    .collect()
+            }
+        };
+        let messages = messages.into_iter();
         let colors = self.colors;
         let fonts = self.fonts.clone();
         let cache = self.splits.entry(split).or_default();

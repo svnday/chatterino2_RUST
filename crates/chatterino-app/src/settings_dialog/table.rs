@@ -62,6 +62,8 @@ pub struct TableResponse {
     pub add_pressed: bool,
     /// A row was edited, removed or moved; the page should store the rows.
     pub changed: bool,
+    /// A text cell was clicked: row and column (`QTableView::clicked`).
+    pub clicked: Option<(usize, usize)>,
 }
 
 /// `filterSearchResults`: whether any row contains `query` (ignoring case)
@@ -233,6 +235,7 @@ impl EditableTable {
                                     );
                                     if label.clicked() {
                                         clicked_row = Some(index);
+                                        response.clicked = Some((index, c));
                                     }
                                     if label.double_clicked() && column.kind == ColumnKind::Text {
                                         self.editing = Some(Editing {

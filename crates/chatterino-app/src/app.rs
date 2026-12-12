@@ -103,6 +103,8 @@ struct ChannelDialog {
 enum SplitAction {
     Close(SplitId),
     ChangeChannel(SplitId),
+    /// "Set filters…" (`Split::setFiltersDialog`).
+    SetFilters(SplitId),
     AddSibling(SplitId),
     /// The header was dragged far enough to pick the split up.
     StartDrag(SplitId),
@@ -304,6 +306,10 @@ pub struct ChatterinoApp {
     /// The settings generation highlights and ignores were last built
     /// from (`HighlightController::rebuildChecks` on change).
     applied_settings_generation: Option<u64>,
+    /// `/filtering/filters`, rebuilt when the settings change.
+    filter_records: Vec<chatterino_core::filters::FilterRecord>,
+    /// The "Select filters" dialog: the split and the ticked filter IDs.
+    select_filters: Option<(SplitId, Vec<String>)>,
     /// The settings generation the theme, fonts and zoom were applied for.
     applied_appearance_generation: Option<u64>,
     appearance: Option<Appearance>,
@@ -443,6 +449,8 @@ impl ChatterinoApp {
             split_drag: None,
             settings,
             applied_settings_generation: None,
+            filter_records: Vec::new(),
+            select_filters: None,
             applied_appearance_generation: None,
             appearance: None,
             current_username,
@@ -990,6 +998,59 @@ impl ChatterinoApp {
     }
 
     /// `SelectChannelDialog`, reduced to its Twitch "Channel" field.
+    /// `SelectChannelFiltersDialog`: a checkbox per saved filter.
+    fn select_filters_window(&mut self, ctx: &egui::Context) {
+        let Some((id, selection)) = &mut self.select_filters else {
+            return;
+        };
+        let mut done = None;
+        let mut open = true;
+        egui::Window::new("Select filters")
+            .id(egui::Id::unique("select-filters"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(300.0)
+                    .show(ui, |ui| {
+                        if self.filter_records.is_empty() {
+                            ui.label("No filters defined");
+                        }
+                        for record in &self.filter_records {
+                            let mut on =
+                                selection.iter().any(|s| s.eq_ignore_ascii_case(&record.id));
+                            if ui.checkbox(&mut on, &record.name).changed() {
+                                if on {
+                                    selection.push(record.id.clone());
+                                } else {
+                                    selection.retain(|s| !s.eq_ignore_ascii_case(&record.id));
+                                }
+                            }
+                        }
+                    });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Cancel").clicked() {
+                        done = Some(false);
+                    }
+                    if ui.button("Ok").clicked() {
+                        done = Some(true);
+                    }
+                });
+            });
+        if !open {
+            done = Some(false);
+        }
+        let Some(ok) = done else {
+            return;
+        };
+        let (id, selection) = (*id, selection.clone());
+        self.select_filters = None;
+        if ok && let Some(split) = self.split_mut(id) {
+            split.filters = selection;
+        }
+    }
+
     fn channel_dialog_window(&mut self) {
         let Some(dialog) = &mut self.channel_dialog else {
             return;
@@ -1550,6 +1611,10 @@ impl ChatterinoApp {
                 SplitAction::ChangeChannel(id) => {
                     self.open_channel_dialog(id, "Change channel", false)
                 }
+                SplitAction::SetFilters(id) => {
+                    let current = self.find_split(id).map(|s| s.filters.clone());
+                    self.select_filters = current.map(|f| (id, f));
+                }
                 SplitAction::AddSibling(id) => self.append_new_split(Some(id)),
                 SplitAction::Insert(id, direction) => self.insert_new_split(Some((id, direction))),
                 SplitAction::StartDrag(id) => self.start_split_drag(id),
@@ -1643,6 +1708,12 @@ impl ChatterinoApp {
                 )
             },
         );
+        // updateChannelText: " - filtered" when the split has filters.
+        let title = if !title.is_empty() && !split.filters.is_empty() {
+            format!("{title} - filtered")
+        } else {
+            title
+        };
         let modes = channel
             .map(|c| room_modes(&c.room_state, self.has_mod_rights(c)))
             .unwrap_or_default();
@@ -1710,6 +1781,10 @@ impl ChatterinoApp {
         header_ui.menu_button("⋮", |ui| {
             if ui.button("Change channel").clicked() {
                 action = Some(SplitAction::ChangeChannel(id));
+                ui.close();
+            }
+            if ui.button("Set filters…").clicked() {
+                action = Some(SplitAction::SetFilters(id));
                 ui.close();
             }
             if ui.button("Close").clicked() {
@@ -1789,6 +1864,41 @@ impl ChatterinoApp {
                     .id_salt(("split-chat", id)),
             );
             chat_ui.set_clip_rect(chat_rect);
+            // ChannelView::shouldIncludeMessage
+            let records = &self.filter_records;
+            let exclude_self = self.settings.get(&keys::EXCLUDE_USER_MESSAGES_FROM_FILTER);
+            let me = self.account.as_ref().map(|a| a.login.clone());
+            let live = channel.live.status.live;
+            let include = |m: &chatterino_core::Message| {
+                if exclude_self
+                    && me.as_deref().is_some_and(|me| {
+                        m.sender_login
+                            .as_deref()
+                            .is_some_and(|l| l.eq_ignore_ascii_case(me))
+                    })
+                {
+                    return true;
+                }
+                chatterino_core::filters::filter_set_passes(
+                    records,
+                    &split.filters,
+                    &chatterino_core::filters::MessageContext {
+                        message: m,
+                        channel_live: live,
+                        watching: None,
+                    },
+                )
+            };
+            let generation = {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                split.filters.hash(&mut h);
+                self.applied_settings_generation.hash(&mut h);
+                me.hash(&mut h);
+                h.finish()
+            };
+            let filter: Option<crate::chat_view::MessageFilter<'_>> =
+                (!split.filters.is_empty()).then_some((&include, generation));
             let chat_actions = self.chat_view.show(
                 &mut chat_ui,
                 id,
@@ -1796,6 +1906,7 @@ impl ChatterinoApp {
                 &mut self.images,
                 &self.emotes.badges,
                 self.emotes.badge_generation,
+                filter,
             );
             if let Some(chat) = chat_actions.into_iter().next() {
                 action = Some(SplitAction::Chat(id, chat));
@@ -1867,6 +1978,9 @@ impl ChatterinoApp {
             blocked_user_logins: old.blocked_user_logins.clone(),
         });
         self.state.inline_whispers = s.get(&keys::INLINE_WHISPERS);
+        self.filter_records = chatterino_core::filters::records_from_json(
+            s.get_raw(chatterino_core::filters::FILTERS_PATH),
+        );
     }
 }
 
@@ -1985,6 +2099,7 @@ impl eframe::App for ChatterinoApp {
         self.follow_current_account();
         self.login_window();
         self.channel_dialog_window();
+        self.select_filters_window(ui.ctx());
         // Ctrl+P: the default "openSettings" window hotkey.
         if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::P)) {
             self.open_settings(Preference::None);
