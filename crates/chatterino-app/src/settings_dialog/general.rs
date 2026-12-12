@@ -35,12 +35,13 @@ const TOGGLE_LOCAL_R9K_HOTKEY: &str = "Ctrl+H";
 #[cfg(not(windows))]
 const OPEN_SETTINGS_HOTKEY: &str = "Ctrl+P";
 
-/// The built-in themes (`Theme::builtInThemes`), as `(label, key)`.
-/// Custom themes from the Themes folder are added by the themes port.
+/// `Theme::availableThemes`: the built-in themes, then the custom ones
+/// from the Themes folder, as `(label, key)`.
 pub fn available_themes() -> Vec<(String, String)> {
-    ["White", "Light", "Dark", "Black"]
+    let paths = chatterino_core::paths::Paths::new(None).ok();
+    chatterino_core::theme::available_themes(paths.as_ref().map(|p| p.themes.as_path()))
         .into_iter()
-        .map(|t| (t.to_owned(), t.to_owned()))
+        .map(|t| (t.name, t.key))
         .collect()
 }
 
@@ -1179,6 +1180,14 @@ pub fn layout() -> Vec<Item> {
             .enabled_if(|s| s.get(&keys::OPEN_LINKS_INCOGNITO)),
         );
     }
+    l.add(
+        Widget::custom_checkbox(
+            "Restart on crash (requires restart)",
+            crate::crash::should_recover,
+            crate::crash::set_should_recover,
+        )
+        .tooltip("When possible, restart Chatterino if the program crashes"),
+    );
     l.add(
         Widget::inverse_checkbox("Show moderation messages", &keys::HIDE_MODERATION_ACTIONS)
             .tooltip("Show messages for timeouts, bans, and other moderator actions."),

@@ -38,6 +38,36 @@ pub fn save_should_recover(crash_dir: &Path, value: bool) {
     }
 }
 
+/// The "Restart on crash" checkbox's value, read from the recovery file
+/// once (`CrashHandler::shouldRecover`).
+pub fn should_recover() -> bool {
+    *recover_flag().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Saves the "Restart on crash" checkbox; used after the next restart.
+pub fn set_should_recover(on: bool) {
+    *recover_flag().lock().unwrap_or_else(|e| e.into_inner()) = on;
+    if let Some(dir) = crash_dir() {
+        save_should_recover(&dir, on);
+    }
+}
+
+fn crash_dir() -> Option<PathBuf> {
+    chatterino_core::paths::Paths::new(None)
+        .ok()
+        .map(|p| p.crashdumps)
+}
+
+fn recover_flag() -> &'static std::sync::Mutex<bool> {
+    static FLAG: std::sync::OnceLock<std::sync::Mutex<bool>> = std::sync::OnceLock::new();
+    FLAG.get_or_init(|| {
+        let on = crash_dir()
+            .and_then(|d| read_should_recover(&d))
+            .unwrap_or(false);
+        std::sync::Mutex::new(on)
+    })
+}
+
 /// Installs the panic hook. The setting is read once now; by default (no
 /// file yet) the app does not restart, and the file is created with
 /// `false` like the C++ constructor does.

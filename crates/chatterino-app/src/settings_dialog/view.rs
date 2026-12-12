@@ -127,6 +127,21 @@ impl Widget {
         )
     }
 
+    /// `SettingWidget::customCheckbox`: a value kept outside the settings.
+    pub fn custom_checkbox(
+        label: impl Into<String>,
+        get: impl Fn() -> bool + 'static,
+        set: impl Fn(bool) + 'static,
+    ) -> Self {
+        Self::new(
+            label,
+            Kind::Check {
+                get: Box::new(move |_| get()),
+                set: Box::new(move |_, v| set(v)),
+            },
+        )
+    }
+
     /// `SettingWidget::inverseCheckbox`: checked when the setting is off.
     pub fn inverse_checkbox(label: impl Into<String>, setting: &'static Setting<bool>) -> Self {
         Self::new(

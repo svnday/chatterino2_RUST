@@ -304,6 +304,9 @@ pub struct ChatterinoApp {
     /// The settings generation highlights and ignores were last built
     /// from (`HighlightController::rebuildChecks` on change).
     applied_settings_generation: Option<u64>,
+    /// The settings generation the theme, fonts and zoom were applied for.
+    applied_appearance_generation: Option<u64>,
+    appearance: Option<Appearance>,
     /// `/accounts/current` as last applied; a change switches accounts
     /// (`currentUsername.connect` in `TwitchAccountManager::load`).
     current_username: String,
@@ -440,6 +443,8 @@ impl ChatterinoApp {
             split_drag: None,
             settings,
             applied_settings_generation: None,
+            applied_appearance_generation: None,
+            appearance: None,
             current_username,
             account_popup: false,
             settings_dialog: SettingsDialog::default(),
@@ -459,54 +464,77 @@ impl ChatterinoApp {
         app
     }
 
-    /// The settings file, read-only, until the app holds a settings
-    /// store of its own.
-    fn read_settings() -> (Option<Paths>, Settings) {
-        let paths = Paths::new(None).ok();
-        let settings = match &paths {
-            Some(p) => Settings::load(&p.settings).0,
-            None => Settings::in_memory(),
-        };
-        (paths, settings)
-    }
-
     /// `Theme::update`: loads the theme named in the settings (or the
     /// light/dark system theme for "System") and applies it.
     pub fn load_theme(&mut self) {
-        let (paths, settings) = Self::read_settings();
+        let paths = Paths::new(None).ok();
         self.themes = available_themes(paths.as_ref().map(|p| p.themes.as_path()));
-        let name = settings.get(&keys::THEME_NAME);
-        let light = settings.get(&keys::LIGHT_SYSTEM_THEME_NAME);
-        let dark = settings.get(&keys::DARK_SYSTEM_THEME_NAME);
+        let s = &self.settings;
+        let name = s.get(&keys::THEME_NAME);
+        let light = s.get(&keys::LIGHT_SYSTEM_THEME_NAME);
+        let dark = s.get(&keys::DARK_SYSTEM_THEME_NAME);
         let os_light = self.ctx.system_theme().map(|t| t == egui::Theme::Light);
         let key = theme::current_key(&name, &light, &dark, os_light).to_owned();
         self.set_theme(Theme::load(&key, &self.themes));
     }
 
     /// Installs the chat font and applies the `uiScale` zoom and the
-    /// always-on-top setting.
+    /// always-on-top setting, each only when it changed.
     pub fn load_appearance(&mut self) {
-        let (_, settings) = Self::read_settings();
-        let fonts = fonts::install(
-            &self.ctx,
-            FontSettings {
-                family: settings.get(&keys::CHAT_FONT_FAMILY),
-                size: settings.get(&keys::CHAT_FONT_SIZE),
-                weight: settings.get(&keys::CHAT_FONT_WEIGHT),
-                bold_scale: settings.get(&keys::BOLD_SCALE),
-            },
-        );
-        self.chat_view.set_fonts(fonts);
-        self.ctx.options_mut(|o| o.zoom_with_keyboard = false);
-        self.ctx
-            .set_zoom_factor(chatterino_settings::clamped_ui_scale(&settings));
-        // `BaseWindow::setTopMost` from `/appearance/windowAlwaysOnTop`.
-        if settings.get(&keys::WINDOW_TOP_MOST) {
-            self.ctx
-                .send_viewport_cmd(egui::ViewportCommand::WindowLevel(
-                    egui::WindowLevel::AlwaysOnTop,
-                ));
+        let s = &self.settings;
+        let font_settings = FontSettings {
+            family: s.get(&keys::CHAT_FONT_FAMILY),
+            size: s.get(&keys::CHAT_FONT_SIZE),
+            weight: s.get(&keys::CHAT_FONT_WEIGHT),
+            bold_scale: s.get(&keys::BOLD_SCALE),
+        };
+        let zoom = chatterino_settings::clamped_ui_scale(s);
+        let top_most = s.get(&keys::WINDOW_TOP_MOST);
+        let applied = self.appearance.as_ref();
+        if applied.is_none_or(|a| a.fonts != font_settings) {
+            let fonts = fonts::install(&self.ctx, font_settings.clone());
+            self.chat_view.set_fonts(fonts);
         }
+        if applied.is_none_or(|a| a.zoom != zoom) {
+            self.ctx.options_mut(|o| o.zoom_with_keyboard = false);
+            self.ctx.set_zoom_factor(zoom);
+        }
+        // `BaseWindow::setTopMost` from `/appearance/windowAlwaysOnTop`.
+        if applied.map_or(top_most, |a| a.top_most != top_most) {
+            self.ctx
+                .send_viewport_cmd(egui::ViewportCommand::WindowLevel(if top_most {
+                    egui::WindowLevel::AlwaysOnTop
+                } else {
+                    egui::WindowLevel::Normal
+                }));
+        }
+        self.appearance = Some(Appearance {
+            fonts: font_settings,
+            zoom,
+            top_most,
+        });
+    }
+
+    /// Re-applies theme and appearance after the settings changed.
+    fn apply_appearance_settings(&mut self) {
+        let generation = self.settings.generation();
+        if self.applied_appearance_generation == Some(generation) {
+            return;
+        }
+        self.applied_appearance_generation = Some(generation);
+        let s = &self.settings;
+        let os_light = self.ctx.system_theme().map(|t| t == egui::Theme::Light);
+        let key = theme::current_key(
+            &s.get(&keys::THEME_NAME),
+            &s.get(&keys::LIGHT_SYSTEM_THEME_NAME),
+            &s.get(&keys::DARK_SYSTEM_THEME_NAME),
+            os_light,
+        )
+        .to_owned();
+        if key != self.theme.key {
+            self.load_theme();
+        }
+        self.load_appearance();
     }
 
     /// `/c2-theme-autoreload`: re-reads the theme file every 500 ms.
@@ -1362,6 +1390,11 @@ impl ChatterinoApp {
         // SHOW_ADD_SPLIT_REGIONS / SHOW_SPLIT_OVERLAY_MODIFIERS: Ctrl+Alt.
         let ctrl_alt = ui.input(|i| i.modifiers.command && i.modifiers.alt && !i.modifiers.shift);
         let dragging_split = self.split_drag.is_some();
+        // SplitContainer::paintEvent: the container in `splits.background`,
+        // its hint text in `splits.header.text`.
+        ui.painter()
+            .rect_filled(area, 0.0, rgba(self.theme.splits.background));
+        let hint_color = rgba(self.theme.splits.header.text);
         let tab = self.selected_tab_index();
         let tree = &mut self.layout.main_window_mut().tabs[tab].splits;
         if tree.root.is_none() && !dragging_split {
@@ -1375,7 +1408,7 @@ impl ChatterinoApp {
                     "Click to add a split"
                 },
                 FontId::proportional(14.0),
-                ui.visuals().weak_text_color(),
+                hint_color,
             );
             if response.clicked() {
                 self.append_new_split(None);
@@ -1883,9 +1916,17 @@ fn migrate_highlight_settings(settings: &mut Settings, storage: Option<&dyn efra
     });
 }
 
+/// The font, zoom and always-on-top values last applied.
+struct Appearance {
+    fonts: FontSettings,
+    zoom: f32,
+    top_most: bool,
+}
+
 impl eframe::App for ChatterinoApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.apply_highlight_settings();
+        self.apply_appearance_settings();
         self.chat_view.fade_history = self.settings.get(&keys::FADE_MESSAGE_HISTORY);
         self.state.moderation = moderation_options(&self.settings);
         if let Some(dialog) = &self.crash_dialog
