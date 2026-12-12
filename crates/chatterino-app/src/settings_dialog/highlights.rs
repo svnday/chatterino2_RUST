@@ -752,9 +752,14 @@ fn outcome_rows(ui: &mut egui::Ui, h: &mut Highlight) {
     ui.label(status);
     ui.end_row();
 
-    ui.add_enabled(!sound.is_empty(), egui::Button::new("Test sound"))
+    if ui
+        .add_enabled(!sound.is_empty(), egui::Button::new("Test sound"))
         .on_disabled_hover_text("No sound selected")
-        .on_hover_text("Sound playback isn't ported yet");
+        .clicked()
+        && let Some(sound) = h.sound()
+    {
+        crate::sound::play(&sound);
+    }
     ui.end_row();
 }
 

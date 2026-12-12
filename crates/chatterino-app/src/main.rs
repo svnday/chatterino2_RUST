@@ -24,6 +24,7 @@ mod fonts;
 mod images;
 mod search_popup;
 mod settings_dialog;
+mod sound;
 mod split_input;
 mod twitch_services;
 mod user_card;

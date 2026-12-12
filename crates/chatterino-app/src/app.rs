@@ -15,6 +15,7 @@ use chatterino_core::theme::{self, AutoReload, Theme, ThemeDescriptor, available
 use chatterino_core::{Channel, ChatState, MENTIONS_CHANNEL, Message, WHISPERS_CHANNEL};
 use chatterino_providers::cache::DiskCache;
 use chatterino_providers::twitch::HelixAuth;
+use chatterino_settings::enums::StreamerModeSetting;
 use chatterino_settings::{Settings, keys};
 use chatterino_twitch::{
     ClientConfig, ClientEvent, Credentials, RoomState, TwitchClient, TwitchEvent,
@@ -108,6 +109,8 @@ enum SplitAction {
     SetFilters(SplitId),
     /// "Search…" (`Split::showSearch(true)`).
     Search(SplitId),
+    /// "Mute highlight sounds" (`Settings::toggleMutedChannel`).
+    ToggleMuted(String),
     AddSibling(SplitId),
     /// The header was dragged far enough to pick the split up.
     StartDrag(SplitId),
@@ -363,6 +366,10 @@ impl ChatterinoApp {
             None => Settings::in_memory(),
         };
         migrate_highlight_settings(&mut settings, cc.storage);
+        crate::sound::init(
+            settings.get(&keys::SOUND_BACKEND),
+            settings.get(&keys::SOUND_MINIAUDIO_KEEP_ENGINE_ALIVE),
+        );
         // TwitchAccountManager::load: the current account from settings.
         if let Some(login) = saved.account.as_deref() {
             accounts::migrate_single_account(&mut settings, login);
@@ -1210,6 +1217,40 @@ impl ChatterinoApp {
         }
     }
 
+    /// `actuallyTriggerHighlights`: play the highlight's sound and flash
+    /// the taskbar, unless streamer mode mutes mentions or the channel is
+    /// muted. The sound plays while Chatterino is focused only with
+    /// "Play highlight sound even when Chatterino is focused".
+    fn trigger_highlights(&mut self) {
+        if self.state.alerts.is_empty() {
+            return;
+        }
+        // Detecting streaming software isn't ported: only "Enabled" counts.
+        let streamer_mode =
+            self.settings.get(&keys::ENABLE_STREAMER_MODE) == StreamerModeSetting::Enabled;
+        let mute_mentions = streamer_mode && self.settings.get(&keys::STREAMER_MODE_MUTE_MENTIONS);
+        let muted = self.settings.get(&keys::MUTED_CHANNELS);
+        let focused = self.ctx.input(|i| i.focused);
+        let play = !focused || self.settings.get(&keys::HIGHLIGHT_ALWAYS_PLAY_SOUND);
+        let mut alert = false;
+        for a in self.state.alerts.drain(..) {
+            if mute_mentions || is_muted_channel(&muted, &a.channel) {
+                continue;
+            }
+            if play && let Some(sound) = &a.sound {
+                crate::sound::play(sound);
+            }
+            alert |= a.window_alert;
+        }
+        if alert {
+            // WindowManager::sendAlert
+            self.ctx
+                .send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                    egui::UserAttentionType::Informational,
+                ));
+        }
+    }
+
     /// `Split::showSearch`: `Some(split)` searches that split, `None` every
     /// split except AutoMod ones.
     fn show_search(&mut self, split: Option<SplitId>) {
@@ -1671,6 +1712,12 @@ impl ChatterinoApp {
                     self.open_channel_dialog(id, "Change channel", false)
                 }
                 SplitAction::Search(id) => self.show_search(Some(id)),
+                SplitAction::ToggleMuted(channel) => {
+                    let mut muted = self.settings.get(&keys::MUTED_CHANNELS);
+                    toggle_muted_channel(&mut muted, &channel);
+                    self.settings.set(&keys::MUTED_CHANNELS, muted);
+                    self.settings.save();
+                }
                 SplitAction::SetFilters(id) => {
                     let current = self.find_split(id).map(|s| s.filters.clone());
                     self.select_filters = current.map(|f| (id, f));
@@ -1838,6 +1885,15 @@ impl ChatterinoApp {
             if ui.button("Change channel").clicked() {
                 action = Some(SplitAction::ChangeChannel(id));
                 ui.close();
+            }
+            if let Some(channel) = split.twitch_channel() {
+                let channel = Channel::new(channel).name;
+                let muted = self.settings.get(&keys::MUTED_CHANNELS);
+                let mut on = is_muted_channel(&muted, &channel);
+                if ui.checkbox(&mut on, "Mute highlight sounds").clicked() {
+                    action = Some(SplitAction::ToggleMuted(channel));
+                    ui.close();
+                }
             }
             if ui.button("Search…").clicked() {
                 action = Some(SplitAction::Search(id));
@@ -2119,14 +2175,7 @@ impl eframe::App for ChatterinoApp {
         }
         self.services
             .poll(&mut self.state, &moderation_options(&self.settings));
-        // MessageBuilder::triggerHighlights -> WindowManager::sendAlert:
-        // flash the taskbar. Sounds come with the sound backend.
-        if self.state.alerts.drain(..).any(|a| a.window_alert) {
-            self.ctx
-                .send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
-                    egui::UserAttentionType::Informational,
-                ));
-        }
+        self.trigger_highlights();
         self.images.poll();
         let title = window_title(self.account.as_ref().map(|a| a.login.as_str()));
         if title != self.title {
@@ -2516,6 +2565,22 @@ fn visuals(theme: &Theme) -> egui::Visuals {
     v
 }
 
+/// `Settings::isMutedChannel`.
+fn is_muted_channel(muted: &[String], channel: &str) -> bool {
+    muted
+        .iter()
+        .any(|c| c.to_lowercase() == channel.to_lowercase())
+}
+
+/// `Settings::toggleMutedChannel`.
+fn toggle_muted_channel(muted: &mut Vec<String>, channel: &str) {
+    if is_muted_channel(muted, channel) {
+        muted.retain(|c| c.to_lowercase() != channel.to_lowercase());
+    } else {
+        muted.push(channel.to_owned());
+    }
+}
+
 /// The channel a split shows messages from.
 fn split_channel_name(split: &Split) -> Option<String> {
     match split.kind.as_str() {
@@ -2559,6 +2624,16 @@ fn passes_split_filters(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mutes_channels_case_insensitively() {
+        let mut muted = vec!["Forsen".to_owned()];
+        assert!(is_muted_channel(&muted, "forsen"));
+        toggle_muted_channel(&mut muted, "FORSEN");
+        assert!(muted.is_empty());
+        toggle_muted_channel(&mut muted, "xqc");
+        assert_eq!(muted, ["xqc"]);
+    }
 
     #[test]
     fn formats_room_modes_like_the_split_header() {
