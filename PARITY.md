@@ -142,7 +142,7 @@ and `controllers/commands/builtin/**`: ⬜ unless noted. The dispatcher
 `chatterino-core/src/commands.rs`; built-ins register in
 `chatterino-app/src/app/commands/mod.rs`, one file per C++ group.
 
-- **Chat/mod:** `/ban` `/banid` `/timeout` `/untimeout` `/unban` `/warn` `/delete` `/clear` `/mod` `/unmod` `/vip` `/unvip` `/mods` `/vips` `/monitor` `/unmonitor` `/restrict` `/unrestrict` `/shield` `/shieldoff` `/lowtrust`
+- **Chat/mod:** ✅ `/ban` `/banid` `/timeout` `/untimeout` `/unban` (with `--channel`) `/mod` `/unmod` `/vip` `/unvip` (Helix); ⬜ `/warn` `/delete` `/clear` `/mods` `/vips` `/monitor` `/unmonitor` `/restrict` `/unrestrict` `/shield` `/shieldoff` `/lowtrust`
 - **Room settings:** `/slow` `/slowoff` `/followers` `/followersoff` `/subscribers` `/subscribersoff` `/emoteonly` `/emoteonlyoff` `/uniquechat` `/uniquechatoff` (`/r9kbeta` aliases)
 - **Channel:** `/announce` (+ blue/green/orange/purple) `/raid` `/unraid` `/shoutout` `/commercial` `/marker` `/clip` `/settitle` `/setgame` `/poll` `/endpoll` `/cancelpoll` `/prediction` `/lockprediction` `/completeprediction` `/cancelprediction` `/pin` `/unpin`
 - **User:** `/w` `/reply` `/block` `/unblock` `/ignore` `/unignore` `/follow` `/unfollow` `/user` `/usercard` `/color` `/chatters` `/uptime` `/requests`

@@ -6,6 +6,7 @@
 //! in C++; add a file and register its commands in [`register_builtins`].
 
 mod misc;
+mod moderation;
 
 use std::path::PathBuf;
 
@@ -47,6 +48,15 @@ pub fn register_builtins(commands: &mut Commands) {
     #[cfg(debug_assertions)]
     commands.register("/fakemsg", misc::inject_fake_message);
     commands.register("/copy", misc::copy_to_clipboard);
+    commands.register("/mod", moderation::add_moderator);
+    commands.register("/unmod", moderation::remove_moderator);
+    commands.register("/vip", moderation::add_vip);
+    commands.register("/unvip", moderation::remove_vip);
+    commands.register("/unban", moderation::unban_user);
+    commands.register("/untimeout", moderation::unban_user);
+    commands.register("/timeout", moderation::send_timeout);
+    commands.register("/ban", moderation::send_ban);
+    commands.register("/banid", moderation::send_ban_by_id);
 }
 
 /// Builds the command controller with the built-ins and the user's custom

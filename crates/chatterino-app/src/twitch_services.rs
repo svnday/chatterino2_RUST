@@ -72,6 +72,12 @@ enum Update {
     },
     Bttv(bttv::Event),
     Seventv(seventv::Event),
+    /// A system message from a finished command (`addSystemMessage` in a
+    /// Helix callback).
+    SystemMessage {
+        channel: String,
+        text: String,
+    },
 }
 
 struct LiveChannel {
@@ -287,6 +293,21 @@ impl TwitchServices {
         }
     }
 
+    /// Runs `work` (a command's Helix calls) in the background; the system
+    /// message it returns, if any, is added to `channel`.
+    pub fn spawn_command<F>(&self, channel: String, work: F)
+    where
+        F: std::future::Future<Output = Option<String>> + Send + 'static,
+    {
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        self.runtime.spawn(async move {
+            if let Some(text) = work.await {
+                let _ = tx.send(Update::SystemMessage { channel, text });
+                ctx.request_repaint();
+            }
+        });
+    }
+
     /// Runs timers and applies finished work. Call once per frame.
     pub fn poll(&mut self, state: &mut ChatState) {
         let now = Instant::now();
@@ -343,6 +364,11 @@ impl TwitchServices {
                 reconnect,
                 result,
             } => self.apply_history(state, &channel, reconnect, result),
+            Update::SystemMessage { channel, text } => {
+                if let Some(channel) = state.channel_mut(&channel) {
+                    channel.push(chatterino_core::Message::system(&text));
+                }
+            }
             Update::SeventvInfo { channel, info } => {
                 if let Some(api) = &self.seventv {
                     api.subscribe_user(&info.user_id, &info.emote_set_id);

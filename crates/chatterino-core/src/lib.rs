@@ -3,6 +3,7 @@
 //! This crate turns Twitch events into per-channel message history the UI
 //! can draw. It does no networking and no drawing, so it is easy to test.
 
+pub mod channel_action;
 pub mod color;
 pub mod commands;
 pub mod completion;
