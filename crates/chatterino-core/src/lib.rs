@@ -9,6 +9,7 @@ pub mod commands;
 pub mod completion;
 pub mod emote_popup;
 pub mod eventsub;
+pub mod filters;
 pub mod format_time;
 pub mod highlights;
 pub mod ignores;
@@ -110,21 +111,31 @@ fn chat_traits(m: &ChatMessage) -> MessageTraits {
 
 impl Highlighter<'_> {
     /// Runs the highlight checks on `msg` and sets its highlight flags
-    /// (`MessageBuilder::parseHighlights`).
+    /// (`MessageBuilder::parseHighlights`). `channel_live` is what filter
+    /// highlights see as `channel.live`.
     pub fn apply(
         &self,
         msg: &mut Message,
         text: &str,
         traits: MessageTraits,
+        channel_live: bool,
         alerts: &mut Vec<HighlightAlert>,
     ) {
+        msg.traits = traits;
         let login = msg.sender_login.clone().unwrap_or_default();
+        let filter_msg = msg.clone();
+        let filter_context = filters::MessageContext {
+            message: &filter_msg,
+            channel_live,
+            watching: None,
+        };
         let Some(result) = self.controller.check(&CheckParams {
             sender_login: &login,
             text,
             badges: &msg.badges,
             traits,
             is_self: self.login.is_some_and(|me| me.eq_ignore_ascii_case(&login)),
+            filter_context: Some(&filter_context),
         }) else {
             return;
         };
@@ -273,7 +284,13 @@ impl Channel {
                 }
                 let m = &process_ignores(highlighter.ignores, m);
                 let mut msg = Message::from_chat(m, &self.emotes, &self.global_emotes);
-                highlighter.apply(&mut msg, &m.text, chat_traits(m), alerts);
+                highlighter.apply(
+                    &mut msg,
+                    &m.text,
+                    chat_traits(m),
+                    self.live.status.live,
+                    alerts,
+                );
                 self.push(msg);
                 // IrcMessageHandler: chan->addRecentChatter(msg->displayName)
                 self.chatters.add_recent_chatter(&m.display_name);
@@ -297,7 +314,13 @@ impl Channel {
                     msg.channel = self.name.clone();
                     msg.sender_login = n.raw.tags.get("login").map(str::to_owned);
                     let mut sys_alerts = Vec::new();
-                    highlighter.apply(&mut msg, &n.system_message, traits, &mut sys_alerts);
+                    highlighter.apply(
+                        &mut msg,
+                        &n.system_message,
+                        traits,
+                        self.live.status.live,
+                        &mut sys_alerts,
+                    );
                     msg.sender_login = None;
                     // `historical` messages don't play sounds.
                     if !n.raw.tags.contains("historical") {
@@ -310,7 +333,7 @@ impl Channel {
                     let mut msg = Message::from_chat(m, &self.emotes, &self.global_emotes);
                     let mut traits = traits;
                     traits.first_message = m.first_message;
-                    highlighter.apply(&mut msg, &m.text, traits, alerts);
+                    highlighter.apply(&mut msg, &m.text, traits, self.live.status.live, alerts);
                     self.push(msg);
                 }
             }
@@ -670,7 +693,7 @@ impl ChatState {
             received_whisper: true,
             ..MessageTraits::default()
         };
-        highlighter.apply(&mut msg, &m.text, traits, &mut self.alerts);
+        highlighter.apply(&mut msg, &m.text, traits, false, &mut self.alerts);
         if msg.show_in_mentions {
             self.mentions.push(msg.clone());
         }

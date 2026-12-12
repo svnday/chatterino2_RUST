@@ -2,7 +2,7 @@ use chatterino_twitch::{Badge, ChatMessage, EmoteRange};
 use chrono::{DateTime, Local, TimeZone, Utc};
 
 use crate::color;
-use crate::highlights::Rgba;
+use crate::highlights::{MessageTraits, Rgba};
 use crate::words::{self, EmoteSets, Word};
 
 /// An RGB color the UI can draw directly.
@@ -75,6 +75,15 @@ pub struct Message {
     /// `MessageFlag::Untimeout`: an unban or untimeout, which stops
     /// timeouts before it from stacking with later ones.
     pub untimeout: bool,
+    /// The color the sender picked (`usernameColor`), `None` when unset.
+    pub author_color: Option<Rgb>,
+    /// `Message::bits`: bits cheered.
+    pub bits: i32,
+    /// The channel point reward redeemed with this message (`reward->id`).
+    pub reward_id: Option<String>,
+    /// Message flags from tags (`Subscription`, `FirstMessage`, ...), as
+    /// given to the highlight checks; read by filters.
+    pub traits: MessageTraits,
 }
 
 impl Message {
@@ -126,6 +135,10 @@ impl Message {
             count: 1,
             pubsub: false,
             untimeout: false,
+            author_color: base,
+            bits: m.bits.map_or(0, |b| i32::try_from(b).unwrap_or(i32::MAX)),
+            reward_id: m.custom_reward_id.clone(),
+            traits: MessageTraits::default(),
         }
     }
 
@@ -168,6 +181,10 @@ impl Message {
             count: 1,
             pubsub: false,
             untimeout: false,
+            author_color: None,
+            bits: 0,
+            reward_id: None,
+            traits: MessageTraits::default(),
         }
     }
 }

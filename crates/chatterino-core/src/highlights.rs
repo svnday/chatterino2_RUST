@@ -1068,7 +1068,7 @@ impl AnnouncementColor {
 }
 
 /// `HighlightCheckParams`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct CheckParams<'a> {
     pub sender_login: &'a str,
     pub text: &'a str,
@@ -1076,10 +1076,14 @@ pub struct CheckParams<'a> {
     pub traits: MessageTraits,
     /// The message is from the logged-in user.
     pub is_self: bool,
+    /// What filter highlights read (`runContext`); filter highlights never
+    /// match without one.
+    pub filter_context: Option<&'a dyn crate::filters::Context>,
 }
 
 enum Matcher {
     Regex(Regex),
+    Filter(crate::filters::Filter),
     Whisper,
     Subscription,
     Announcement { override_colors: bool },
@@ -1198,8 +1202,12 @@ impl HighlightController {
                             .collect();
                         (Matcher::Badge(ids), false)
                     }
-                    // TODO: the filter language (controllers/filters).
-                    Kind::Filter { .. } => return None,
+                    // FilterHighlight::rebuildFilter: no check for a filter
+                    // that doesn't parse.
+                    Kind::Filter { filter_text } => (
+                        Matcher::Filter(crate::filters::Filter::parse(filter_text).ok()?),
+                        false,
+                    ),
                 };
                 Some(Check {
                     highlight: h.clone(),
@@ -1255,6 +1263,9 @@ impl HighlightController {
         let h = &check.highlight;
         let matched = match &check.matcher {
             Matcher::Regex(re) => re.is_match(p.text).unwrap_or(false),
+            Matcher::Filter(filter) => p
+                .filter_context
+                .is_some_and(|ctx| filter.execute(ctx).as_bool()),
             Matcher::Whisper => t.received_whisper,
             Matcher::Subscription => t.subscription,
             Matcher::ChannelPoints => t.redeemed,
@@ -1310,6 +1321,7 @@ mod tests {
             badges: &[],
             traits: MessageTraits::default(),
             is_self: false,
+            filter_context: None,
         }
     }
 
@@ -1317,6 +1329,36 @@ mod tests {
         let mut s = HighlightSettings::default();
         s.highlights.push(h);
         s
+    }
+
+    #[test]
+    fn filter_highlights_use_the_message_context() {
+        struct Ctx;
+        impl crate::filters::Context for Ctx {
+            fn identifier(&self, name: &str) -> crate::filters::Value {
+                crate::filters::Value::Bool(name == "author.subbed")
+            }
+        }
+        let c = HighlightController::new(
+            &with(Highlight::user_defined(Kind::Filter {
+                filter_text: "author.subbed && !flags.highlighted".into(),
+            })),
+            None,
+        );
+        assert!(
+            c.check(&params("a", "hi")).is_none(),
+            "no context, no match"
+        );
+        let mut p = params("a", "hi");
+        p.filter_context = Some(&Ctx);
+        assert!(c.check(&p).is_some());
+        let broken = HighlightController::new(
+            &with(Highlight::user_defined(Kind::Filter {
+                filter_text: "author.subbed &&".into(),
+            })),
+            None,
+        );
+        assert!(broken.check(&p).is_none());
     }
 
     #[test]
