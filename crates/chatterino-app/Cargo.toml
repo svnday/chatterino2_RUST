@@ -13,6 +13,7 @@ name = "chatterino"
 path = "src/main.rs"
 
 [dependencies]
+rodio.workspace = true
 arboard.workspace = true
 chatterino-core.workspace = true
 chatterino-eventsub.workspace = true
