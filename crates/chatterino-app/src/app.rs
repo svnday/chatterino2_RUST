@@ -1700,6 +1700,16 @@ impl eframe::App for ChatterinoApp {
                 self.settings.get(&keys::CHAT_FONT_FAMILY),
                 self.settings.get(&keys::CHAT_FONT_SIZE)
             ),
+            blocked_users: if self.account.is_some() {
+                self.state
+                    .ignores()
+                    .blocked_user_logins
+                    .iter()
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            },
         };
         let ctx = ui.ctx().clone();
         self.settings_dialog
