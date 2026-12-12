@@ -742,6 +742,7 @@ fn card_ui(
                 images,
                 badges,
                 badge_generation,
+                None,
             );
             for action in chat {
                 actions.push(CardAction::Chat {

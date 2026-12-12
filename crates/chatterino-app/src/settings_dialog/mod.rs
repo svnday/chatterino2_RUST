@@ -10,6 +10,7 @@
 pub mod about;
 pub mod accounts;
 pub mod external_tools;
+pub mod filters;
 pub mod general;
 pub mod highlights;
 pub mod ignores;
@@ -171,6 +172,7 @@ pub struct SettingsDialog {
     nicknames_table: table::EditableTable,
     highlights: highlights::HighlightsPage,
     ignores: ignores::IgnoresPage,
+    filters: filters::FiltersPage,
     confirm_clear_cache: bool,
     font: FontDialog,
     /// A message box: title and text (`QMessageBox::information/warning`).
@@ -200,6 +202,7 @@ impl Default for SettingsDialog {
             nicknames_table: table::EditableTable::default(),
             highlights: highlights::HighlightsPage::default(),
             ignores: ignores::IgnoresPage::default(),
+            filters: filters::FiltersPage::default(),
             confirm_clear_cache: false,
             font: FontDialog::default(),
             message: None,
@@ -341,6 +344,7 @@ impl SettingsDialog {
                         view::filter(&self.external, &query).any || query.is_empty()
                     }
                     Tab::Nicknames => nicknames::filter(settings, &query),
+                    Tab::Filters => filters::filter(settings, &query),
                     // Pages without their own `filterElements` match only
                     // through `filterItemsRec`, which sees no `S*` widgets
                     // on these pages.
@@ -450,6 +454,7 @@ impl SettingsDialog {
                 }
                 Tab::Highlights => self.highlights.show(ui, settings),
                 Tab::Ignores => self.ignores.show(ui, settings, &page_ctx.blocked_users),
+                Tab::Filters => self.filters.show(ui, settings, &query),
                 other => {
                     let name = self
                         .tabs
