@@ -11,9 +11,11 @@ use chatterino_core::layout::{
 };
 use chatterino_core::paths::Paths;
 use chatterino_core::send::{SendLimiter, SendRefused, prepare_message};
+use chatterino_core::theme::{self, AutoReload, Theme, ThemeDescriptor, available_themes};
 use chatterino_core::{Channel, ChatState, MENTIONS_CHANNEL, Message, WHISPERS_CHANNEL};
 use chatterino_providers::cache::DiskCache;
 use chatterino_providers::twitch::HelixAuth;
+use chatterino_settings::{Settings, keys};
 use chatterino_twitch::{
     ClientConfig, ClientEvent, Credentials, RoomState, TwitchClient, TwitchEvent,
 };
@@ -21,8 +23,10 @@ use eframe::egui::{self, Align2, FontId, Sense, vec2};
 use tokio::runtime::Handle;
 
 use crate::accounts::{self, Account};
-use crate::chat_view::{ChatAction, ChatView};
+use crate::chat_view::{ChatAction, ChatView, theme_color as rgba};
+use crate::crash::LastRunCrashDialog;
 use crate::emotes::EmoteLoader;
+use crate::fonts::{self, FontSettings};
 use crate::images::ImageStore;
 use crate::settings_dialog::view::PageContext;
 use crate::settings_dialog::{Preference, SettingsDialog};
@@ -32,7 +36,6 @@ use crate::user_card::{CardAction, CardEnv, UserCards};
 use chatterino_core::highlights::HighlightSettings;
 use chatterino_core::ignores::{IgnoreSettings, ShowBlockedUsersMessages};
 use chatterino_core::split_header::{self, HeaderSettings};
-use chatterino_settings::{Settings, keys};
 use commands::{CommandContext, Commands};
 
 const TABS_KEY: &str = "tabs";
@@ -301,6 +304,9 @@ pub struct ChatterinoApp {
     /// The settings generation highlights and ignores were last built
     /// from (`HighlightController::rebuildChecks` on change).
     applied_settings_generation: Option<u64>,
+    /// The settings generation the theme, fonts and zoom were applied for.
+    applied_appearance_generation: Option<u64>,
+    appearance: Option<Appearance>,
     /// `/accounts/current` as last applied; a change switches accounts
     /// (`currentUsername.connect` in `TwitchAccountManager::load`).
     current_username: String,
@@ -313,6 +319,14 @@ pub struct ChatterinoApp {
     services: TwitchServices,
     /// Open user cards (`UserInfoPopup`).
     user_cards: UserCards,
+    theme: Theme,
+    themes: Vec<ThemeDescriptor>,
+    /// Set while `/c2-theme-autoreload` is on.
+    theme_reload: Option<AutoReload>,
+    /// Shown after the app restarted itself from a crash.
+    pub crash_dialog: Option<LastRunCrashDialog>,
+    /// The window title last sent to the OS.
+    title: String,
 }
 
 impl ChatterinoApp {
@@ -321,8 +335,6 @@ impl ChatterinoApp {
         runtime: Handle,
         extra_channels: &[String],
     ) -> Self {
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());
-
         let saved: SavedTabs = cc
             .storage
             .and_then(|s| eframe::get_value(s, TABS_KEY))
@@ -431,16 +443,112 @@ impl ChatterinoApp {
             split_drag: None,
             settings,
             applied_settings_generation: None,
+            applied_appearance_generation: None,
+            appearance: None,
             current_username,
             account_popup: false,
             settings_dialog: SettingsDialog::default(),
             user_cards,
             helix,
             services,
+            theme: Theme::default(),
+            themes: Vec::new(),
+            theme_reload: None,
+            crash_dialog: None,
+            title: String::new(),
         };
         app.command_items = commands::completion_items(&app.commands);
+        app.load_theme();
+        app.load_appearance();
         app.sync_channels();
         app
+    }
+
+    /// `Theme::update`: loads the theme named in the settings (or the
+    /// light/dark system theme for "System") and applies it.
+    pub fn load_theme(&mut self) {
+        let paths = Paths::new(None).ok();
+        self.themes = available_themes(paths.as_ref().map(|p| p.themes.as_path()));
+        let s = &self.settings;
+        let name = s.get(&keys::THEME_NAME);
+        let light = s.get(&keys::LIGHT_SYSTEM_THEME_NAME);
+        let dark = s.get(&keys::DARK_SYSTEM_THEME_NAME);
+        let os_light = self.ctx.system_theme().map(|t| t == egui::Theme::Light);
+        let key = theme::current_key(&name, &light, &dark, os_light).to_owned();
+        self.set_theme(Theme::load(&key, &self.themes));
+    }
+
+    /// Installs the chat font and applies the `uiScale` zoom and the
+    /// always-on-top setting, each only when it changed.
+    pub fn load_appearance(&mut self) {
+        let s = &self.settings;
+        let font_settings = FontSettings {
+            family: s.get(&keys::CHAT_FONT_FAMILY),
+            size: s.get(&keys::CHAT_FONT_SIZE),
+            weight: s.get(&keys::CHAT_FONT_WEIGHT),
+            bold_scale: s.get(&keys::BOLD_SCALE),
+        };
+        let zoom = chatterino_settings::clamped_ui_scale(s);
+        let top_most = s.get(&keys::WINDOW_TOP_MOST);
+        let applied = self.appearance.as_ref();
+        if applied.is_none_or(|a| a.fonts != font_settings) {
+            let fonts = fonts::install(&self.ctx, font_settings.clone());
+            self.chat_view.set_fonts(fonts);
+        }
+        if applied.is_none_or(|a| a.zoom != zoom) {
+            self.ctx.options_mut(|o| o.zoom_with_keyboard = false);
+            self.ctx.set_zoom_factor(zoom);
+        }
+        // `BaseWindow::setTopMost` from `/appearance/windowAlwaysOnTop`.
+        if applied.map_or(top_most, |a| a.top_most != top_most) {
+            self.ctx
+                .send_viewport_cmd(egui::ViewportCommand::WindowLevel(if top_most {
+                    egui::WindowLevel::AlwaysOnTop
+                } else {
+                    egui::WindowLevel::Normal
+                }));
+        }
+        self.appearance = Some(Appearance {
+            fonts: font_settings,
+            zoom,
+            top_most,
+        });
+    }
+
+    /// Re-applies theme and appearance after the settings changed.
+    fn apply_appearance_settings(&mut self) {
+        let generation = self.settings.generation();
+        if self.applied_appearance_generation == Some(generation) {
+            return;
+        }
+        self.applied_appearance_generation = Some(generation);
+        let s = &self.settings;
+        let os_light = self.ctx.system_theme().map(|t| t == egui::Theme::Light);
+        let key = theme::current_key(
+            &s.get(&keys::THEME_NAME),
+            &s.get(&keys::LIGHT_SYSTEM_THEME_NAME),
+            &s.get(&keys::DARK_SYSTEM_THEME_NAME),
+            os_light,
+        )
+        .to_owned();
+        if key != self.theme.key {
+            self.load_theme();
+        }
+        self.load_appearance();
+    }
+
+    /// `/c2-theme-autoreload`: re-reads the theme file every 500 ms.
+    #[allow(dead_code)]
+    pub fn set_theme_auto_reload(&mut self, on: bool) {
+        self.theme_reload = on.then(AutoReload::default);
+    }
+
+    fn set_theme(&mut self, theme: Theme) {
+        tracing::info!(theme = %theme.key, "Theme updated");
+        chatterino_core::color::set_light_theme(theme.is_light);
+        self.ctx.set_visuals(visuals(&theme));
+        self.chat_view.set_theme(&theme);
+        self.theme = theme;
     }
 
     fn switch_account(&mut self, account: Option<Account>) {
@@ -1282,6 +1390,11 @@ impl ChatterinoApp {
         // SHOW_ADD_SPLIT_REGIONS / SHOW_SPLIT_OVERLAY_MODIFIERS: Ctrl+Alt.
         let ctrl_alt = ui.input(|i| i.modifiers.command && i.modifiers.alt && !i.modifiers.shift);
         let dragging_split = self.split_drag.is_some();
+        // SplitContainer::paintEvent: the container in `splits.background`,
+        // its hint text in `splits.header.text`.
+        ui.painter()
+            .rect_filled(area, 0.0, rgba(self.theme.splits.background));
+        let hint_color = rgba(self.theme.splits.header.text);
         let tab = self.selected_tab_index();
         let tree = &mut self.layout.main_window_mut().tabs[tab].splits;
         if tree.root.is_none() && !dragging_split {
@@ -1295,7 +1408,7 @@ impl ChatterinoApp {
                     "Click to add a split"
                 },
                 FontId::proportional(14.0),
-                ui.visuals().weak_text_color(),
+                hint_color,
             );
             if response.clicked() {
                 self.append_new_split(None);
@@ -1508,8 +1621,8 @@ impl ChatterinoApp {
             self.focused = Some(id);
         }
 
-        ui.painter()
-            .rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
+        let colors = self.theme.splits;
+        ui.painter().rect_filled(rect, 0.0, rgba(colors.background));
 
         // Header (`SplitHeader`): title centered; room modes, the menu and
         // the add-split button on the right.
@@ -1533,21 +1646,33 @@ impl ChatterinoApp {
         let modes = channel
             .map(|c| room_modes(&c.room_state, self.has_mod_rights(c)))
             .unwrap_or_default();
-        ui.painter().rect_filled(
-            header,
+        // `SplitHeader::paintEvent`: background and border by focus.
+        let (header_bg, header_border, header_text) = if focused {
+            (
+                colors.header.focused_background,
+                colors.header.focused_border,
+                colors.header.focused_text,
+            )
+        } else {
+            (
+                colors.header.background,
+                colors.header.border,
+                colors.header.text,
+            )
+        };
+        ui.painter().rect_filled(header, 0.0, rgba(header_bg));
+        ui.painter().rect_stroke(
+            header.shrink(0.5),
             0.0,
-            if focused {
-                ui.visuals().selection.bg_fill.gamma_multiply(0.35)
-            } else {
-                ui.visuals().faint_bg_color
-            },
+            egui::Stroke::new(1.0, rgba(header_border)),
+            egui::StrokeKind::Inside,
         );
         ui.painter().text(
             header.center(),
             Align2::CENTER_CENTER,
             &title,
             FontId::proportional(13.0),
-            ui.visuals().strong_text_color(),
+            rgba(header_text),
         );
         let title_response = ui.interact(
             header,
@@ -1791,11 +1916,24 @@ fn migrate_highlight_settings(settings: &mut Settings, storage: Option<&dyn efra
     });
 }
 
+/// The font, zoom and always-on-top values last applied.
+struct Appearance {
+    fonts: FontSettings,
+    zoom: f32,
+    top_most: bool,
+}
+
 impl eframe::App for ChatterinoApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.apply_highlight_settings();
+        self.apply_appearance_settings();
         self.chat_view.fade_history = self.settings.get(&keys::FADE_MESSAGE_HISTORY);
         self.state.moderation = moderation_options(&self.settings);
+        if let Some(dialog) = &self.crash_dialog
+            && !dialog.show(&self.ctx)
+        {
+            self.crash_dialog = None;
+        }
         while let Ok(event) = self.events.try_recv() {
             if let ClientEvent::AuthFailed { .. } = &event {
                 // The saved token stopped working (revoked or expired).
@@ -1824,6 +1962,22 @@ impl eframe::App for ChatterinoApp {
                 ));
         }
         self.images.poll();
+        let title = window_title(self.account.as_ref().map(|a| a.login.as_str()));
+        if title != self.title {
+            self.ctx
+                .send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
+        if let Some(zoom) = fonts::zoom_hotkeys(&self.ctx, self.ctx.zoom_factor()) {
+            self.ctx.set_zoom_factor(zoom);
+        }
+        if let Some(reload) = &mut self.theme_reload {
+            let key = self.theme.key.clone();
+            if let Some(theme) = reload.poll(&key, &self.themes, Instant::now()) {
+                self.set_theme(theme);
+            }
+            self.ctx.request_repaint_after(theme::AUTO_RELOAD_INTERVAL);
+        }
         self.emotes.poll(&mut self.state);
         if self.settings_dialog.take_login_request() {
             self.login.open = true;
@@ -2100,7 +2254,10 @@ fn completion_settings(settings: &Settings) -> chatterino_core::completion::Comp
 /// in `RunGui.cpp`.
 fn disk_cache(runtime: &Handle) -> DiskCache {
     let dir = match Paths::new(None) {
-        Ok(paths) => paths.cache_directory(""),
+        Ok(paths) => {
+            let settings = Settings::load(&paths.settings).0;
+            paths.cache_directory(&settings.get(&keys::CACHE_PATH))
+        }
         Err(err) => {
             tracing::warn!(%err, "no app data folder; caching in the temp folder");
             std::env::temp_dir().join("chatterino-rust-cache")
@@ -2134,6 +2291,50 @@ fn moderation_options(settings: &Settings) -> chatterino_core::moderation::Moder
         )
         .unwrap_or(0),
     }
+}
+
+/// `Window::onAccountSelected`: `Version::fullVersion`, plus the account
+/// on Linux and macOS (Windows shows it in the custom title bar instead).
+fn window_title(login: Option<&str>) -> String {
+    let mut title = format!("Chatterino {}", env!("CARGO_PKG_VERSION"));
+    if cfg!(debug_assertions) {
+        title.push_str(" DEBUG");
+    }
+    if cfg!(any(target_os = "linux", target_os = "macos")) {
+        match login {
+            None => title.push_str(" - not logged in"),
+            Some(login) => {
+                title.push_str(" - ");
+                title.push_str(login);
+            }
+        }
+    }
+    title
+}
+
+/// egui's own widgets in the theme's colors: the window and tab colors for
+/// panels and buttons, the input colors for text boxes.
+fn visuals(theme: &Theme) -> egui::Visuals {
+    let mut v = if theme.is_light {
+        egui::Visuals::light()
+    } else {
+        egui::Visuals::dark()
+    };
+    let window = rgba(theme.window.background);
+    v.panel_fill = window;
+    v.window_fill = window;
+    v.faint_bg_color = rgba(theme.splits.header.background);
+    v.extreme_bg_color = rgba(theme.splits.input.background);
+    v.override_text_color = Some(rgba(theme.window.text));
+    v.hyperlink_color = rgba(theme.messages.text_colors.link);
+    v.text_cursor.stroke.color = rgba(theme.messages.text_colors.caret);
+    v.selection.bg_fill = rgba(theme.tabs.selected.backgrounds.regular);
+    v.selection.stroke.color = rgba(theme.tabs.selected.text);
+    let regular = &theme.tabs.regular;
+    v.widgets.inactive.weak_bg_fill = rgba(regular.backgrounds.regular);
+    v.widgets.inactive.fg_stroke.color = rgba(regular.text);
+    v.widgets.hovered.weak_bg_fill = rgba(regular.backgrounds.hover);
+    v
 }
 
 #[cfg(test)]

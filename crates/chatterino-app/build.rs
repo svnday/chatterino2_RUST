@@ -1,5 +1,6 @@
 //! Build information for the About page (`common/Version.cpp`,
-//! `cmake/GIT.cmake`) and the contributor avatars it shows.
+//! `cmake/GIT.cmake`) and the contributor avatars it shows, plus the icon and
+//! version info in `chatterino.exe` (`resources/windows.rc`).
 
 use std::path::Path;
 use std::process::Command;
@@ -70,4 +71,28 @@ fn main() {
     code.push_str("];\n");
     let out = Path::new(&env::var("OUT_DIR").expect("set by cargo")).join("avatars.rs");
     fs::write(out, code).expect("write avatars.rs");
+
+    windows_resources();
+}
+
+/// Embeds the icon and version info, only when
+/// `CHATTERINO_WINDOWS_RESOURCES=1` is set (the release workflow sets it):
+/// it needs the Windows SDK's `rc.exe`, which a plain `cargo run` shouldn't
+/// require.
+fn windows_resources() {
+    println!("cargo:rerun-if-env-changed=CHATTERINO_WINDOWS_RESOURCES");
+    let windows = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
+    let wanted = env::var("CHATTERINO_WINDOWS_RESOURCES").as_deref() == Ok("1");
+    if !(windows && wanted) {
+        return;
+    }
+    let mut res = winresource::WindowsResource::new();
+    res.set_icon("../../resources/icon.ico")
+        .set("ProductName", "Chatterino")
+        .set("FileDescription", "Chatterino (Rust)")
+        .set("CompanyName", "Chatterino Team")
+        .set("LegalCopyright", "MIT License");
+    if let Err(err) = res.compile() {
+        panic!("could not embed the Windows resources: {err}");
+    }
 }

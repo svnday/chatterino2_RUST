@@ -23,6 +23,7 @@ pub mod paths;
 pub mod recent_messages;
 pub mod send;
 pub mod split_header;
+pub mod theme;
 pub mod words;
 
 use std::collections::VecDeque;

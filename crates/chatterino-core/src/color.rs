@@ -47,6 +47,19 @@ pub fn random_color(user_id: &str) -> Rgb {
     TWITCH_USERNAME_COLORS[index as usize]
 }
 
+static LIGHT_THEME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the current theme is light (`getTheme()->isLightTheme()`), for
+/// colors normalized as messages are built.
+pub fn light_theme() -> bool {
+    LIGHT_THEME.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Called when the theme changes.
+pub fn set_light_theme(light: bool) {
+    LIGHT_THEME.store(light, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// `Theme::normalizeColor`: keeps names readable against the theme's
 /// background. On a dark theme, dark colors are raised to 50% lightness
 /// and blues and purples get lighter still; a light theme mirrors that.

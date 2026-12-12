@@ -18,29 +18,21 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use chatterino_core::highlights::Rgba;
+use chatterino_core::theme::{Rgba as ThemeRgba, Theme};
 use chatterino_core::{Channel, MENTIONS_CHANNEL, Message, MessageKind, Rgb, Word};
 use chatterino_providers::{Emote, ImageSet};
 use eframe::egui::{self, Color32, FontId, Galley, Pos2, Rect, Sense, Vec2, pos2, vec2};
 
 use crate::emotes::Badges;
+use crate::fonts::{FontStyle, Fonts};
 use crate::images::ImageStore;
 
 /// The `timestampFormat` setting's default, Qt `h:mm`: 24-hour, no leading
 /// zero on the hour.
 const TIMESTAMP_FORMAT: &str = "%-H:%M";
-const TEXT_SIZE: f32 = 13.0;
 const MARGIN_X: f32 = 8.0;
 const MARGIN_Y: f32 = 4.0;
 const COMPACT_EMOTES_OFFSET: f32 = 4.0;
-const TIMESTAMP_COLOR: Color32 = Color32::from_gray(120);
-const TEXT_COLOR: Color32 = Color32::from_gray(225);
-const SYSTEM_COLOR: Color32 = Color32::from_gray(150);
-const DISABLED_COLOR: Color32 = Color32::from_gray(95);
-/// The dark theme's `messages.disabled` (`#99191919`), drawn over faded
-/// history.
-const HISTORY_FADE_COLOR: Color32 = Color32::from_rgba_unmultiplied_const(0x19, 0x19, 0x19, 0x99);
-/// `messages.textColors.link` in the Dark theme.
-const LINK_COLOR: Color32 = Color32::from_rgb(0x42, 0x86, 0xF4);
 /// Stale layouts redone per frame outside the visible area.
 const RELAYOUT_BUDGET: usize = 50;
 
@@ -153,8 +145,32 @@ struct Layout {
     items: Vec<Item>,
 }
 
+/// The theme's message colors (`MessageColors::applyTheme`).
+#[derive(Clone, Copy)]
+struct Colors {
+    text: Color32,
+    system: Color32,
+    link: Color32,
+    /// Drawn over disabled (timed out) messages (`MessageLayout::paint`).
+    disabled: Color32,
+    background: Color32,
+}
+
+impl Colors {
+    fn from_theme(theme: &Theme) -> Self {
+        let rgba = theme_color;
+        let m = &theme.messages;
+        Self {
+            text: rgba(m.text_colors.regular),
+            system: rgba(m.text_colors.system),
+            link: rgba(m.text_colors.link),
+            disabled: rgba(m.disabled),
+            background: rgba(m.backgrounds.regular),
+        }
+    }
+}
+
 /// Per-channel layout caches.
-#[derive(Default)]
 pub struct ChatView {
     /// Laid-out messages by split, then by message seq.
     splits: HashMap<u64, HashMap<u64, Layout>>,
@@ -163,9 +179,58 @@ pub struct ChatView {
     menu: Option<MenuTarget>,
     /// `fadeMessageHistory`: draw history from recent-messages faded.
     pub fade_history: bool,
+    colors: Colors,
+    fonts: ChatFonts,
+}
+
+/// The fonts messages use (`FontStyle::ChatMedium` and friends).
+#[derive(Clone)]
+struct ChatFonts {
+    medium: FontId,
+    bold: FontId,
+    timestamp: FontId,
+}
+
+impl ChatFonts {
+    fn new(fonts: &Fonts) -> Self {
+        Self {
+            medium: fonts.font(FontStyle::ChatMedium),
+            bold: fonts.font(FontStyle::ChatMediumBold),
+            timestamp: fonts.font(FontStyle::TimestampMedium),
+        }
+    }
+}
+
+impl Default for ChatView {
+    fn default() -> Self {
+        Self {
+            splits: HashMap::new(),
+            cleared_before: HashMap::new(),
+            menu: None,
+            fade_history: false,
+            colors: Colors::from_theme(&Theme::default()),
+            fonts: ChatFonts {
+                medium: FontId::proportional(13.0),
+                bold: FontId::proportional(13.0),
+                timestamp: FontId::proportional(13.0),
+            },
+        }
+    }
 }
 
 impl ChatView {
+    /// Uses a new theme's colors, laying every message out again.
+    /// Uses new fonts, laying every message out again.
+    pub fn set_fonts(&mut self, fonts: Fonts) {
+        self.fonts = ChatFonts::new(&fonts);
+        self.splits.clear();
+    }
+
+    pub fn set_theme(&mut self, theme: &Theme) {
+        self.colors = Colors::from_theme(theme);
+        self.splits.clear();
+    }
+
     /// Forgets the layouts of splits that were closed.
     pub fn retain(&mut self, splits: &std::collections::HashSet<u64>) {
         self.splits.retain(|id, _| splits.contains(id));
@@ -197,6 +262,8 @@ impl ChatView {
         let cleared_before = self.cleared_before.get(&split).copied().unwrap_or(0);
         let skip = channel.messages.partition_point(|m| m.seq < cleared_before);
         let messages = channel.messages.range(skip..);
+        let colors = self.colors;
+        let fonts = self.fonts.clone();
         let cache = self.splits.entry(split).or_default();
         // Forget messages that scrolled out of the history.
         if let Some(first) = channel.messages.front() {
@@ -223,6 +290,8 @@ impl ChatView {
                     ignore_highlights: channel.is_special(),
                     // ChannelView: MessageElementFlag::ChannelName
                     show_channel_name: channel.name == MENTIONS_CHANNEL,
+                    colors,
+                    fonts,
                     width,
                     ppp,
                 };
@@ -264,6 +333,11 @@ impl ChatView {
 
                 let (rect, response) = ctx.ui.allocate_exact_size(vec2(width, top), Sense::click());
                 let painter = ctx.ui.painter_at(ctx.ui.clip_rect());
+                painter.rect_filled(
+                    viewport.translate(rect.min.to_vec2()),
+                    0.0,
+                    colors.background,
+                );
                 let time = ctx.ui.input(|i| i.time);
                 let hover = response.hover_pos();
                 let mut tooltip = None;
@@ -299,7 +373,7 @@ impl ChatView {
                     for item in &layout.items {
                         match item {
                             Item::Text { pos, galley, .. } => {
-                                painter.galley(origin + pos.to_vec2(), galley.clone(), TEXT_COLOR);
+                                painter.galley(origin + pos.to_vec2(), galley.clone(), colors.text);
                             }
                             Item::Image {
                                 rect: r,
@@ -309,11 +383,8 @@ impl ChatView {
                                 ..
                             } => {
                                 let r = r.translate(origin.to_vec2());
-                                let tint = if *dim {
-                                    Color32::from_white_alpha(90)
-                                } else {
-                                    Color32::WHITE
-                                };
+                                let _ = dim;
+                                let tint = Color32::WHITE;
                                 // Layers are centered on each other (LayeredEmoteElement).
                                 for (url, size) in layers {
                                     if let Some(img) = ctx.images.get(url) {
@@ -332,13 +403,14 @@ impl ChatView {
                             }
                         }
                     }
-                    // MessageLayout::paint: history is covered with the
-                    // theme's `messages.disabled` color.
-                    if msg.history && fade_history {
+                    // MessageLayout::paint: disabled messages and faded
+                    // history are covered with the theme's
+                    // `messages.disabled` color.
+                    if layout.state.0 || (msg.history && fade_history) {
                         painter.rect_filled(
                             Rect::from_min_size(origin, vec2(width, layout.height)),
                             0.0,
-                            HISTORY_FADE_COLOR,
+                            colors.disabled,
                         );
                     }
                 }
@@ -632,6 +704,8 @@ struct LayoutCtx<'a> {
     channel: &'a str,
     ignore_highlights: bool,
     show_channel_name: bool,
+    colors: Colors,
+    fonts: ChatFonts,
     width: f32,
     ppp: f32,
 }
@@ -715,13 +789,16 @@ impl Lines {
 
 impl LayoutCtx<'_> {
     fn galley(&self, text: String, color: Color32) -> Arc<Galley> {
-        self.ui
-            .painter()
-            .layout_no_wrap(text, FontId::proportional(TEXT_SIZE), color)
+        self.galley_in(text, color, &self.fonts.medium)
+    }
+
+    fn galley_in(&self, text: String, color: Color32, font: &FontId) -> Arc<Galley> {
+        self.ui.painter().layout_no_wrap(text, font.clone(), color)
     }
 
     fn text(&self, lines: &mut Lines, text: &str, color: Color32, trailing_space: bool) {
-        self.text_with_link(lines, text, color, trailing_space, None);
+        let font = self.fonts.medium.clone();
+        self.text_with_link(lines, text, color, trailing_space, None, &font);
     }
 
     fn text_with_link(
@@ -731,8 +808,9 @@ impl LayoutCtx<'_> {
         color: Color32,
         trailing_space: bool,
         link: Option<ElementLink>,
+        font: &FontId,
     ) {
-        let galley = self.galley(text.to_owned(), color);
+        let galley = self.galley_in(text.to_owned(), color, font);
         if galley.size().x <= lines.max_width {
             lines.add(
                 galley.size(),
@@ -746,16 +824,16 @@ impl LayoutCtx<'_> {
         let mut chunk = String::new();
         for ch in text.chars() {
             chunk.push(ch);
-            let width = self.galley(chunk.clone(), color).size().x;
+            let width = self.galley_in(chunk.clone(), color, font).size().x;
             if width > lines.max_width - lines.x && chunk.chars().count() > 1 {
                 chunk.pop();
-                let galley = self.galley(std::mem::take(&mut chunk), color);
+                let galley = self.galley_in(std::mem::take(&mut chunk), color, font);
                 lines.add(galley.size(), false, false, text_item(galley, link.clone()));
                 lines.break_line();
                 chunk.push(ch);
             }
         }
-        let galley = self.galley(chunk, color);
+        let galley = self.galley_in(chunk, color, font);
         lines.add(
             galley.size(),
             false,
@@ -779,7 +857,8 @@ impl LayoutCtx<'_> {
     }
 
     fn layout(&mut self, msg: &Message, key: (u32, u64)) -> Layout {
-        let space = self.galley(" ".into(), TEXT_COLOR).size().x;
+        let colors = self.colors;
+        let space = self.galley(" ".into(), colors.text).size().x;
         let mut lines = Lines {
             max_width: (self.width - 2.0 * MARGIN_X).max(20.0),
             x: 0.0,
@@ -789,30 +868,36 @@ impl LayoutCtx<'_> {
             items: Vec::new(),
         };
         let dim = msg.disabled;
-        let text_color = if dim { DISABLED_COLOR } else { TEXT_COLOR };
+        // Disabled messages keep their colors; an overlay dims them.
+        let text_color = colors.text;
 
         // MessageBuilder::appendChannelName, shown in /mentions.
         if self.show_channel_name && !msg.channel.is_empty() && !msg.channel.starts_with('/') {
-            self.text(&mut lines, &format!("#{}", msg.channel), SYSTEM_COLOR, true);
+            self.text(
+                &mut lines,
+                &format!("#{}", msg.channel),
+                colors.system,
+                true,
+            );
         }
         let time = msg.time.format(TIMESTAMP_FORMAT).to_string();
-        self.text(&mut lines, &time, TIMESTAMP_COLOR, true);
+        // TimestampElement draws in the system color.
+        let timestamp = self.fonts.timestamp.clone();
+        self.text_with_link(&mut lines, &time, colors.system, true, None, &timestamp);
 
         if msg.kind == MessageKind::System {
             for word in &msg.words {
                 match word {
-                    Word::Text(t) => self.text(&mut lines, t, SYSTEM_COLOR, true),
-                    Word::Link(link) => self.link(&mut lines, link, SYSTEM_COLOR),
+                    Word::Text(t) => self.text(&mut lines, t, colors.system, true),
+                    Word::Link(link) => self.link(&mut lines, link, colors.system),
                     Word::Emote { .. } => {}
                 }
             }
         } else {
             self.badges(&mut lines, msg, dim);
-            let name_color = if dim {
-                DISABLED_COLOR
-            } else {
-                rgb(msg.name_color)
-            };
+            let name_color = rgb(msg.name_color);
+            // Usernames are `ChatMediumBold`.
+            let bold = self.fonts.bold.clone();
             // appendUsername: the link holds the display name, or the
             // login when the display name is localized.
             let user = match &msg.sender_login {
@@ -823,18 +908,18 @@ impl LayoutCtx<'_> {
                 // appendUsername for a received whisper: `sender -> me:`,
                 // the sender linked as Link::UserWhisper.
                 let link = Some(ElementLink::UserWhisper(msg.display_name.clone()));
-                self.text_with_link(&mut lines, &msg.display_name, name_color, true, link);
-                self.text(&mut lines, "->", SYSTEM_COLOR, true);
-                self.text(&mut lines, &format!("{to}:"), text_color, true);
+                self.text_with_link(&mut lines, &msg.display_name, name_color, true, link, &bold);
+                self.text(&mut lines, "->", colors.system, true);
+                self.text_with_link(&mut lines, &format!("{to}:"), text_color, true, None, &bold);
             } else if msg.is_action {
                 let link = Some(ElementLink::UserInfo(user));
-                self.text_with_link(&mut lines, &msg.display_name, name_color, true, link);
+                self.text_with_link(&mut lines, &msg.display_name, name_color, true, link, &bold);
             } else {
                 let name = format!("{}:", msg.display_name);
                 let link = Some(ElementLink::UserInfo(user));
-                self.text_with_link(&mut lines, &name, name_color, true, link);
+                self.text_with_link(&mut lines, &name, name_color, true, link, &bold);
                 if let Some(parent) = &msg.reply_to {
-                    self.text(&mut lines, &format!("↪ @{parent}"), SYSTEM_COLOR, true);
+                    self.text(&mut lines, &format!("↪ @{parent}"), colors.system, true);
                 }
             }
             let body_color = if msg.is_action {
@@ -893,9 +978,10 @@ impl LayoutCtx<'_> {
         self.text_with_link(
             lines,
             &link.lowercase,
-            LINK_COLOR,
+            self.colors.link,
             link.suffix.is_empty(),
             url,
+            &self.fonts.medium.clone(),
         );
         if !link.suffix.is_empty() {
             self.text(lines, &link.suffix, color, true);
@@ -1024,6 +1110,10 @@ fn rgb([r, g, b]: Rgb) -> Color32 {
 
 fn rgba(c: Rgba) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r, c.g, c.b, c.a)
+}
+
+pub fn theme_color([r, g, b, a]: ThemeRgba) -> Color32 {
+    Color32::from_rgba_unmultiplied(r, g, b, a)
 }
 
 #[cfg(test)]

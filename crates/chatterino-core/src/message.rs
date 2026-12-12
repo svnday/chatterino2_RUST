@@ -99,7 +99,7 @@ impl Message {
             name_color: color::normalize(
                 base.or_else(|| m.sender_id.as_deref().map(color::random_color))
                     .unwrap_or(color::DEFAULT_NAME_COLOR),
-                false,
+                color::light_theme(),
             ),
             badges: m.badges.clone(),
             emotes: m.emotes.clone(),
