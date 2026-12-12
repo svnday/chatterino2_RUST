@@ -28,6 +28,7 @@ use crate::settings_dialog::view::PageContext;
 use crate::settings_dialog::{Preference, SettingsDialog};
 use crate::split_input::{CompletionInput, InputAction, SplitInput};
 use crate::twitch_services::TwitchServices;
+use crate::user_card::{CardAction, CardEnv, UserCards};
 use chatterino_core::highlights::HighlightSettings;
 use chatterino_core::ignores::{IgnoreSettings, ShowBlockedUsersMessages};
 use chatterino_core::split_header::{self, HeaderSettings};
@@ -310,6 +311,8 @@ pub struct ChatterinoApp {
     helix: chatterino_helix::Helix,
     /// Live status, message history and live emote updates.
     services: TwitchServices,
+    /// Open user cards (`UserInfoPopup`).
+    user_cards: UserCards,
 }
 
 impl ChatterinoApp {
@@ -389,6 +392,12 @@ impl ChatterinoApp {
             }
         }
 
+        let user_cards = UserCards::new(
+            runtime.clone(),
+            http.clone(),
+            helix.clone(),
+            cc.egui_ctx.clone(),
+        );
         let mut app = Self {
             runtime,
             ctx: cc.egui_ctx.clone(),
@@ -422,6 +431,7 @@ impl ChatterinoApp {
             current_username,
             account_popup: false,
             settings_dialog: SettingsDialog::default(),
+            user_cards,
             helix,
             services,
         };
@@ -962,6 +972,24 @@ impl ChatterinoApp {
     /// Ported from `TwitchChannel::sendMessage` and
     /// `TwitchIrcServer::onMessageSendRequested`. Our message shows up when
     /// Twitch delivers it on the read connection, with our real badges.
+    /// `execCommand` then `sendMessage`, for text that wasn't typed
+    /// (the user card's buttons).
+    fn run_command(&mut self, split: SplitId, channel_name: &str, text: &str) {
+        let env = self.command_env(channel_name);
+        let send = match self.commands.exec_command(text, &env, false) {
+            Execution::Send(text) => text,
+            Execution::Builtin { command, words } => command(
+                self,
+                &CommandContext {
+                    words,
+                    channel: channel_name.to_owned(),
+                    split,
+                },
+            ),
+        };
+        self.send_message(channel_name, &send);
+    }
+
     fn send_message(&mut self, channel_name: &str, message: &str) {
         let Some(channel) = self.state.channel_mut(channel_name) else {
             return;
@@ -1002,11 +1030,123 @@ impl ChatterinoApp {
         }
     }
 
+    /// Draws the open user cards and does what they ask.
+    fn user_cards_ui(&mut self, ctx: &egui::Context) {
+        let timeout_buttons = self.settings.get(&keys::TIMEOUT_BUTTONS);
+        let blacklist = self.state.highlight_settings().blacklist.clone();
+        let env = CardEnv {
+            state: &self.state,
+            my_login: self.account.as_ref().map(|a| a.login.as_str()),
+            timeout_buttons: &timeout_buttons,
+            auto_close: self.settings.get(&keys::AUTO_CLOSE_USER_POPUP),
+            blacklist: &blacklist,
+            blocked_user_ids: &self.state.ignores().blocked_user_ids,
+        };
+        let actions = self.user_cards.show(
+            ctx,
+            &env,
+            &mut self.images,
+            &self.emotes.badges,
+            self.emotes.badge_generation,
+        );
+        for action in actions {
+            self.card_action(action);
+        }
+    }
+
+    fn card_action(&mut self, action: CardAction) {
+        match action {
+            CardAction::Command { channel, text } => {
+                // Sent from the split the card was opened in, as if typed.
+                let Some(split) = self.split_showing(&channel) else {
+                    return;
+                };
+                self.run_command(split, &channel, &text);
+            }
+            CardAction::Whisper { split, user } => {
+                let input = &mut self.inputs.entry(split).or_default().text;
+                *input = crate::user_card::set_whisper_target(input, &user);
+                self.focused = Some(split);
+            }
+            CardAction::OpenChannelInTab(name) => {
+                if let Some(split) = self.focused {
+                    self.chat_action(
+                        split,
+                        ChatAction::OpenChannel {
+                            name,
+                            new_tab: true,
+                        },
+                    );
+                }
+            }
+            CardAction::IgnoreHighlights { user, ignore } => {
+                let mut settings = self.state.highlight_settings().clone();
+                if ignore {
+                    settings
+                        .blacklist
+                        .push(chatterino_core::highlights::BlacklistUser {
+                            pattern: user,
+                            regex: false,
+                        });
+                } else {
+                    settings.blacklist.retain(|b| b.pattern != user);
+                }
+                self.state.set_highlight_settings(settings);
+            }
+            CardAction::Blocked { id, login, blocked } => {
+                let mut ignores = self.state.ignores().clone();
+                if blocked {
+                    ignores.blocked_user_ids.insert(id);
+                    ignores.blocked_user_logins.insert(login);
+                } else {
+                    ignores.blocked_user_ids.remove(&id);
+                    ignores.blocked_user_logins.remove(&login);
+                }
+                self.state.set_ignores(ignores);
+            }
+            CardAction::SystemMessage { channel, text } => {
+                if let Some(channel) = self.state.channel_mut(&channel) {
+                    channel.push(Message::system(&text));
+                }
+            }
+            CardAction::Chat { split, action } => self.chat_action(split, action),
+        }
+    }
+
+    /// A split showing this channel: the focused one if it does.
+    fn split_showing(&self, channel: &str) -> Option<SplitId> {
+        let shows = |id: SplitId| {
+            self.find_split(id)
+                .and_then(|s| s.twitch_channel())
+                .is_some_and(|c| Channel::new(c).name == channel)
+        };
+        if let Some(id) = self.focused.filter(|id| shows(*id)) {
+            return Some(id);
+        }
+        self.layout
+            .windows
+            .iter()
+            .flat_map(|w| &w.tabs)
+            .flat_map(|t| t.splits.splits())
+            .map(|s| s.id)
+            .find(|id| shows(*id))
+    }
+
     /// What a click in a split's messages asked for.
     fn chat_action(&mut self, split: SplitId, action: ChatAction) {
         match action {
-            // The user card comes with the UserInfoPopup port.
-            ChatAction::OpenUserCard { .. } => {}
+            ChatAction::OpenUserCard { user, channel } => {
+                let blacklist = self.state.highlight_settings().blacklist.clone();
+                let env = CardEnv {
+                    state: &self.state,
+                    my_login: self.account.as_ref().map(|a| a.login.as_str()),
+                    timeout_buttons: &[],
+                    auto_close: false,
+                    blacklist: &blacklist,
+                    blocked_user_ids: &self.state.ignores().blocked_user_ids,
+                };
+                self.user_cards.open(&user, &channel, split, &env);
+            }
             ChatAction::Mention(user) => {
                 // formatUserMention with mentionUsersWithComma (on by
                 // default): a comma when the mention is the first word.
@@ -1719,6 +1859,7 @@ impl eframe::App for ChatterinoApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| self.split_container(ui));
+        self.user_cards_ui(&ctx);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {

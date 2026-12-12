@@ -357,8 +357,15 @@ fn parse_user_notice(msg: IrcMessage) -> TwitchEvent {
     let Some(channel) = msg.param(0).map(channel_name) else {
         return TwitchEvent::Other(msg);
     };
+    // `trimSubscriberUsername`: the sender is the `login` tag, not the
+    // `tmi.twitch.tv` prefix (`MessageBuilder::parseUsername`).
     let message = if msg.params.len() >= 2 {
-        parse_chat_message(&msg)
+        parse_chat_message(&msg).map(|mut m| {
+            if let Some(login) = tag(&msg, "login") {
+                m.sender_login = login;
+            }
+            m
+        })
     } else {
         None
     };
@@ -525,7 +532,7 @@ mod tests {
         assert_eq!(n.kind, "resub");
         assert_eq!(n.system_message, "bob subscribed for 3 months");
         let m = n.message.unwrap();
-        assert_eq!(m.sender_login, "tmi.twitch.tv");
+        assert_eq!(m.sender_login, "bob");
         assert_eq!(m.text, "great stream");
 
         let TwitchEvent::UserNotice(n) =

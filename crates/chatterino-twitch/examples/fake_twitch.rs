@@ -261,6 +261,39 @@ mod mirror {
             } else {
                 r#"{"data":[]}"#.into()
             }),
+            // Helix users and followers, and IVR's sub age, for user cards.
+            p if p.starts_with("/api.twitch.tv/helix/users?") => {
+                let query = p.split_once('?').map_or("", |(_, q)| q);
+                let param = |key: &str| {
+                    query
+                        .split('&')
+                        .find_map(|kv| kv.strip_prefix(key))
+                        .unwrap_or_default()
+                        .to_lowercase()
+                };
+                let (id, login) = match (param("id="), param("login=")) {
+                    (id, _) if id == "1" => ("1".to_owned(), "pajlada".to_owned()),
+                    (id, login) if login.is_empty() => (id.clone(), format!("user{id}")),
+                    (_, login) if login == "pajlada" => ("1".to_owned(), login),
+                    (_, login) => ("4242".to_owned(), login),
+                };
+                let display = match login.as_str() {
+                    "pajlada" => "Pajlada".to_owned(),
+                    "chatter" => "チャッター".to_owned(),
+                    l => l.to_owned(),
+                };
+                json(format!(
+                    r#"{{"data":[{{"id":"{id}","login":"{login}","display_name":"{display}","type":"","broadcaster_type":"","description":"","profile_image_url":"https://static-cdn.jtvnw.net/jtv_user_pictures/{login}-profile_image-300x300.png","offline_image_url":"","view_count":0,"created_at":"2015-05-02T17:47:43Z"}}]}}"#
+                ))
+            }
+            p if p.starts_with("/api.twitch.tv/helix/channels/followers?") => json(if p.contains("user_id=") {
+                r#"{"total":12345,"data":[{"user_id":"4242","user_login":"x","user_name":"x","followed_at":"2021-03-04T05:06:07Z"}],"pagination":{}}"#.into()
+            } else {
+                r#"{"total":1234567,"data":[],"pagination":{}}"#.into()
+            }),
+            p if p.starts_with("/api.ivr.fi/v2/twitch/subage/") => json(
+                r#"{"statusHidden":false,"followedAt":null,"meta":{"type":"paid","tier":"1","endsAt":null,"renewsAt":null,"giftMeta":null},"cumulative":{"months":14,"start":null,"end":null},"streak":null}"#.into(),
+            ),
             p if p.starts_with("/api.twitch.tv/helix/channels?") => json(
                 r#"{"data":[{"broadcaster_id":"1","broadcaster_login":"pajlada","broadcaster_name":"Pajlada","broadcaster_language":"en","game_id":"509658","game_name":"Just Chatting","title":"Rewriting Chatterino in Rust","delay":0}]}"#.into(),
             ),

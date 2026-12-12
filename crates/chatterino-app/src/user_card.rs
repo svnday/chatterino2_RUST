@@ -1,0 +1,856 @@
+//! The user card: who a chatter is, moderation buttons and their recent
+//! messages in the channel.
+//!
+//! Ported from `src/widgets/dialogs/UserInfoPopup.cpp` (with its
+//! `TimeoutWidget`) and the helpers it uses: `formatLongFriendlyDuration`,
+//! `localizeNumbers`, `LiveIndicator` and `IvrApi::getSubage`.
+
+use std::collections::HashSet;
+use std::sync::mpsc::{Receiver, Sender, channel};
+
+use chatterino_core::format_time::long_friendly_duration;
+use chatterino_core::highlights::BlacklistUser;
+use chatterino_core::layout::SplitId;
+use chatterino_core::{Channel, ChatState, Message, MessageKind};
+use chatterino_helix::Helix;
+use chatterino_helix::User;
+use chatterino_providers::ivr::{self, Subage};
+use chatterino_settings::TimeoutButton;
+use chrono::{DateTime, Local, Utc};
+use eframe::egui::{self, Color32, RichText, vec2};
+use tokio::runtime::Handle;
+
+use crate::chat_view::{ChatAction, ChatView};
+use crate::emotes::Badges;
+use crate::images::ImageStore;
+
+const TEXT_UNAVAILABLE: &str = "(not available)";
+/// `/misc/scrollback/usercardLimit`'s minimum size for the message list.
+const MESSAGES_MIN_SIZE: egui::Vec2 = vec2(400.0, 275.0);
+const AVATAR_SIZE: f32 = 100.0;
+/// Card views draw their messages with split IDs counted down from here,
+/// so they never share a layout cache with a real split.
+const VIEW_ID_BASE: u64 = u64::MAX / 2;
+
+/// What a card asks the app to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CardAction {
+    /// Run a command in the card's channel as if typed there, e.g.
+    /// `/timeout name 600`.
+    Command { channel: String, text: String },
+    /// `SplitInput::setWhisperTarget`.
+    Whisper { split: SplitId, user: String },
+    /// "Open channel in a new tab" in the avatar's menu.
+    OpenChannelInTab(String),
+    /// "Ignore highlights" toggled.
+    IgnoreHighlights { user: String, ignore: bool },
+    /// A block or unblock went through.
+    Blocked {
+        id: String,
+        login: String,
+        blocked: bool,
+    },
+    /// A line for the channel the card was opened from.
+    SystemMessage { channel: String, text: String },
+    /// A click in the card's message list.
+    Chat { split: SplitId, action: ChatAction },
+}
+
+/// What the app knows that the cards need each frame.
+pub struct CardEnv<'a> {
+    pub state: &'a ChatState,
+    pub my_login: Option<&'a str>,
+    pub timeout_buttons: &'a [TimeoutButton],
+    /// `/behaviour/autoCloseUserPopup`
+    pub auto_close: bool,
+    pub blacklist: &'a [BlacklistUser],
+    pub blocked_user_ids: &'a HashSet<String>,
+}
+
+enum Loaded {
+    User(Option<User>),
+    Followers(u64),
+    Live(Option<u64>),
+    Followage(String),
+    Subage(Subage),
+    Block { blocked: bool, ok: bool },
+}
+
+struct Card {
+    id: u64,
+    split: SplitId,
+    /// `userName_`: the login (or display name) it was opened for.
+    user_name: String,
+    user_id: String,
+    /// `underlyingChannel_`: where its messages come from.
+    channel: String,
+    title: String,
+    name: String,
+    localized_name: Option<String>,
+    /// The ID label and what its copy button copies.
+    id_label: (String, String),
+    avatar: Option<String>,
+    followers: String,
+    created: String,
+    created_tooltip: Option<String>,
+    followage: Option<(String, String)>,
+    subage: Option<String>,
+    live_viewers: Option<u64>,
+    /// The user loaded, so Block and Ignore highlights can be used.
+    loaded: bool,
+    blocked: bool,
+    block_busy: bool,
+    confirm_block: bool,
+    pinned: bool,
+    open: bool,
+    /// Frames since it opened; the click that opened it must not close it.
+    frames: u32,
+    position: egui::Pos2,
+}
+
+pub struct UserCards {
+    runtime: Handle,
+    http: reqwest::Client,
+    helix: Helix,
+    ctx: egui::Context,
+    tx: Sender<(u64, Loaded)>,
+    rx: Receiver<(u64, Loaded)>,
+    cards: Vec<Card>,
+    next_id: u64,
+    view: ChatView,
+}
+
+impl UserCards {
+    pub fn new(runtime: Handle, http: reqwest::Client, helix: Helix, ctx: egui::Context) -> Self {
+        let (tx, rx) = channel();
+        Self {
+            runtime,
+            http,
+            helix,
+            ctx,
+            tx,
+            rx,
+            cards: Vec::new(),
+            next_id: 0,
+            view: ChatView::default(),
+        }
+    }
+
+    /// `ChannelView::showUserInfoPopup` and `UserInfoPopup::setData`:
+    /// `name` may be `id:<user id>`.
+    pub fn open(&mut self, name: &str, channel: &str, split: SplitId, env: &CardEnv) {
+        let id = self.next_id;
+        self.next_id += 1;
+        let (user_name, user_id) = match name.strip_prefix("id:") {
+            Some(user_id) => (String::new(), user_id.to_owned()),
+            None => (name.to_owned(), String::new()),
+        };
+        let pointer = self.ctx.pointer_latest_pos().unwrap_or_default();
+        // QPoint offset(width / 3, height / 5) from the cursor.
+        let position = pointer - vec2(140.0, 100.0);
+        self.cards.push(Card {
+            id,
+            split,
+            user_name: user_name.clone(),
+            user_id: user_id.clone(),
+            channel: channel.to_owned(),
+            title: format!("{name}'s Usercard - #{channel}"),
+            name: name.to_owned(),
+            localized_name: None,
+            id_label: (String::new(), String::new()),
+            avatar: None,
+            followers: "Followers: ".to_owned(),
+            created: "Created: ".to_owned(),
+            created_tooltip: None,
+            followage: None,
+            subage: None,
+            live_viewers: None,
+            loaded: false,
+            blocked: false,
+            block_busy: false,
+            confirm_block: false,
+            pinned: false,
+            open: true,
+            frames: 0,
+            position: position.max(egui::Pos2::ZERO),
+        });
+        self.fetch_user(id, user_name, user_id, env);
+    }
+
+    /// `updateUserData`: the user, then everything that needs their ID.
+    fn fetch_user(&self, card: u64, user_name: String, user_id: String, env: &CardEnv) {
+        let channel = self
+            .cards
+            .iter()
+            .find(|c| c.id == card)
+            .map(|c| c.channel.clone())
+            .unwrap_or_default();
+        let room = env.state.channel(&channel);
+        let room_id = room.and_then(|c| c.room_state.room_id.clone());
+        let is_twitch_channel = room.is_some() && !channel.starts_with('/');
+        // Followage needs the broadcaster's or a moderator's token.
+        let can_see_followage = room.is_some_and(|c| {
+            c.is_mod
+                || env
+                    .my_login
+                    .is_some_and(|l| l.eq_ignore_ascii_case(&c.name))
+        });
+        let (helix, http, tx, ctx) = (
+            self.helix.clone(),
+            self.http.clone(),
+            self.tx.clone(),
+            self.ctx.clone(),
+        );
+        self.runtime.spawn(async move {
+            let send = |loaded| {
+                let _ = tx.send((card, loaded));
+                ctx.request_repaint();
+            };
+            let user = if user_id.is_empty() {
+                helix.get_user_by_name(&user_name).await
+            } else {
+                helix.get_user_by_id(&user_id).await
+            };
+            let user = match user {
+                Ok(user) => user,
+                Err(err) => {
+                    tracing::warn!("user card: could not load {user_name}{user_id}: {err:?}");
+                    send(Loaded::User(None));
+                    return;
+                }
+            };
+            send(Loaded::User(Some(user.clone())));
+
+            match helix.get_channel_followers(&user.id, None).await {
+                Ok(f) => send(Loaded::Followers(f.total)),
+                Err(err) => tracing::warn!("Error getting followers: {err:?}"),
+            }
+            match helix.get_stream_by_id(&user.id).await {
+                Ok(stream) => send(Loaded::Live(stream.map(|s| s.viewer_count))),
+                Err(_) => tracing::warn!("Failed to get stream for user ID {}", user.id),
+            }
+            if is_twitch_channel {
+                let name = if user_name.is_empty() {
+                    &user.login
+                } else {
+                    &user_name
+                };
+                if let Ok(subage) = ivr::get_subage(&http, name, &channel).await {
+                    send(Loaded::Subage(subage));
+                }
+                if can_see_followage && let Some(room_id) = room_id {
+                    match helix.get_channel_followers(&room_id, Some(&user.id)).await {
+                        Ok(f) => {
+                            if let Some(follower) = f.specified_follower {
+                                send(Loaded::Followage(follower.followed_at));
+                            }
+                        }
+                        Err(err) => tracing::warn!("Error getting follow age: {err:?}"),
+                    }
+                }
+            }
+        });
+    }
+
+    fn set_blocked(&self, card: &Card, block: bool) {
+        let (helix, tx, ctx, id) = (
+            self.helix.clone(),
+            self.tx.clone(),
+            self.ctx.clone(),
+            card.id,
+        );
+        let user_id = card.user_id.clone();
+        self.runtime.spawn(async move {
+            let result = if block {
+                helix.block_user(&user_id).await
+            } else {
+                helix.unblock_user(&user_id).await
+            };
+            let _ = tx.send((
+                id,
+                Loaded::Block {
+                    blocked: block,
+                    ok: result.is_ok(),
+                },
+            ));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Applies finished requests. Call once per frame.
+    fn poll(&mut self, env: &CardEnv, actions: &mut Vec<CardAction>) {
+        while let Ok((id, loaded)) = self.rx.try_recv() {
+            let Some(card) = self.cards.iter_mut().find(|c| c.id == id) else {
+                continue;
+            };
+            match loaded {
+                Loaded::User(None) => {
+                    // onUserFetchFailed: this can occur when the account
+                    // doesn't exist.
+                    card.followers = format!("Followers: {TEXT_UNAVAILABLE}");
+                    card.created = format!("Created: {TEXT_UNAVAILABLE}");
+                    card.name = card.user_name.clone();
+                    card.id_label = (
+                        format!("ID {TEXT_UNAVAILABLE}"),
+                        TEXT_UNAVAILABLE.to_owned(),
+                    );
+                }
+                Loaded::User(Some(user)) => apply_user(card, &user, env),
+                Loaded::Followers(total) => {
+                    card.followers = format!("Followers: {}", localize_number(total));
+                }
+                Loaded::Live(viewers) => card.live_viewers = viewers,
+                Loaded::Followage(at) => {
+                    if let Some((date, ago)) = date_and_age(&at) {
+                        card.followage = Some((format!("❤ Following since {date}"), ago));
+                    }
+                }
+                Loaded::Subage(subage) => card.subage = subage.label(),
+                Loaded::Block { blocked, ok } => {
+                    card.block_busy = false;
+                    let user = &card.user_name;
+                    let text = match (blocked, ok) {
+                        (true, true) => format!("You successfully blocked user {user}"),
+                        (false, true) => format!("You successfully unblocked user {user}"),
+                        (true, false) => {
+                            format!("User {user} couldn't be blocked, an unknown error occurred!")
+                        }
+                        (false, false) => {
+                            format!("User {user} couldn't be unblocked, an unknown error occurred!")
+                        }
+                    };
+                    if ok {
+                        card.blocked = blocked;
+                        actions.push(CardAction::Blocked {
+                            id: card.user_id.clone(),
+                            login: card.user_name.clone(),
+                            blocked,
+                        });
+                    } else {
+                        card.blocked = !blocked;
+                    }
+                    actions.push(CardAction::SystemMessage {
+                        channel: card.channel.clone(),
+                        text,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Draws every open card.
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        env: &CardEnv,
+        images: &mut ImageStore,
+        badges: &Badges,
+        badge_generation: u64,
+    ) -> Vec<CardAction> {
+        let mut actions = Vec::new();
+        self.poll(env, &mut actions);
+        let mut block_changes = Vec::new();
+        for card in &mut self.cards {
+            let mut open = card.open;
+            let response = egui::Window::new(&card.title)
+                .id(egui::Id::unique(("usercard", card.id)))
+                .open(&mut open)
+                .default_pos(card.position)
+                .resizable(true)
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    card_ui(
+                        ui,
+                        card,
+                        env,
+                        images,
+                        badges,
+                        badge_generation,
+                        &mut self.view,
+                        &mut actions,
+                        &mut block_changes,
+                    );
+                });
+            card.frames += 1;
+            // The "Automatically close usercard when it loses focus" setting:
+            // a click outside an unpinned card closes it.
+            if env.auto_close
+                && !card.pinned
+                && !card.confirm_block
+                && card.frames > 2
+                && let Some(r) = &response
+                && ctx.input(|i| i.pointer.any_pressed())
+                && ctx
+                    .pointer_interact_pos()
+                    .is_some_and(|p| !r.response.rect.contains(p))
+            {
+                open = false;
+            }
+            card.open = open;
+        }
+        for (id, block) in block_changes {
+            if let Some(card) = self.cards.iter().find(|c| c.id == id) {
+                self.set_blocked(card, block);
+            }
+        }
+        self.cards.retain(|c| c.open);
+        actions
+    }
+}
+
+/// `onUserFetched`.
+fn apply_user(card: &mut Card, user: &User, env: &CardEnv) {
+    if card.user_name.is_empty() {
+        card.user_name = user.login.clone();
+        card.name = user.login.clone();
+    }
+    card.user_id = user.id.clone();
+    card.avatar = Some(user.profile_image_url.clone()).filter(|u| !u.is_empty());
+    // A localized display name gets its own copyable label.
+    if user.display_name.to_lowercase() != user.login {
+        card.localized_name = Some(user.display_name.clone());
+    } else {
+        card.name = user.display_name.clone();
+    }
+    card.title = format!("{}'s Usercard - #{}", user.display_name, card.channel);
+    match date_and_age(&user.created_at) {
+        Some((date, ago)) => {
+            card.created = format!("Created: {date}");
+            card.created_tooltip = Some(ago);
+        }
+        None => card.created = "Created: ".to_owned(),
+    }
+    card.id_label = (format!("ID: {}", user.id), user.id.clone());
+    card.blocked = env.blocked_user_ids.contains(&user.id);
+    card.loaded = true;
+}
+
+/// A Helix timestamp as a local ISO date, and how long ago it was.
+fn date_and_age(timestamp: &str) -> Option<(String, String)> {
+    let at = DateTime::parse_from_rfc3339(timestamp)
+        .ok()?
+        .with_timezone(&Utc);
+    let date = at.with_timezone(&Local).format("%Y-%m-%d").to_string();
+    Some((
+        date,
+        format!("{} ago", long_friendly_duration(at, Utc::now())),
+    ))
+}
+
+/// `localizeNumbers` with an English locale: `12,345`.
+pub fn localize_number(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// `calculateTimeoutDuration`: the button's amount in seconds.
+pub fn timeout_seconds(button: &TimeoutButton) -> i64 {
+    let unit = match button.unit.as_str() {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86400,
+        "w" => 604_800,
+        _ => 0,
+    };
+    i64::from(button.amount) * unit
+}
+
+/// `checkMessageUserName`: the user's own messages, and system lines that
+/// start with their name (subscriptions, timeouts).
+fn is_users_message(user: &str, msg: &Message) -> bool {
+    if msg.whisper_to.is_some() || user.is_empty() {
+        return false;
+    }
+    match msg.kind {
+        MessageKind::Chat => msg
+            .sender_login
+            .as_deref()
+            .is_some_and(|l| l.eq_ignore_ascii_case(user)),
+        MessageKind::System => msg
+            .text
+            .split(' ')
+            .next()
+            .is_some_and(|w| w.eq_ignore_ascii_case(user)),
+    }
+}
+
+/// `addCopyableLabel`: a label with a copy button after it.
+fn copyable(ui: &mut egui::Ui, text: RichText, copy: &str, tooltip: &str) {
+    ui.label(text);
+    if ui
+        .add(egui::Button::new(RichText::new("📋").small()).frame(false))
+        .on_hover_text(tooltip)
+        .clicked()
+    {
+        ui.ctx().copy_text(copy.to_owned());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn card_ui(
+    ui: &mut egui::Ui,
+    card: &mut Card,
+    env: &CardEnv,
+    images: &mut ImageStore,
+    badges: &Badges,
+    badge_generation: u64,
+    view: &mut ChatView,
+    actions: &mut Vec<CardAction>,
+    block_changes: &mut Vec<(u64, bool)>,
+) {
+    let channel = env.state.channel(&card.channel);
+    let is_myself = env
+        .my_login
+        .is_some_and(|l| l.eq_ignore_ascii_case(&card.user_name));
+    let is_broadcaster = env
+        .my_login
+        .is_some_and(|l| l.eq_ignore_ascii_case(&card.channel));
+    let has_mod_rights = is_broadcaster || channel.is_some_and(|c| c.is_mod);
+    let command = |text: String| CardAction::Command {
+        channel: card.channel.clone(),
+        text,
+    };
+
+    // First line: avatar, names, ID, follower count and dates.
+    ui.horizontal(|ui| {
+        let (rect, avatar) =
+            ui.allocate_exact_size(vec2(AVATAR_SIZE, AVATAR_SIZE), egui::Sense::click());
+        if let Some(img) = card.avatar.as_deref().and_then(|u| images.get(u)) {
+            ui.painter().image(
+                img.frame_at(ui.input(|i| i.time)),
+                rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+        if avatar.clicked() {
+            open_url(&format!(
+                "https://www.twitch.tv/{}",
+                card.user_name.to_lowercase()
+            ));
+        }
+        // No menu without an avatar (an invalid user's card).
+        if card.avatar.is_some() {
+            avatar.context_menu(|ui| {
+                let url = card.avatar.clone().unwrap_or_default();
+                if ui.button("Open avatar in browser").clicked() {
+                    open_url(&url);
+                    ui.close();
+                }
+                if ui.button("Copy avatar link").clicked() {
+                    ui.ctx().copy_text(url);
+                    ui.close();
+                }
+                if ui.button("Open channel in a new tab").clicked() {
+                    actions.push(CardAction::OpenChannelInTab(card.user_name.to_lowercase()));
+                    ui.close();
+                }
+            });
+        }
+
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                copyable(
+                    ui,
+                    RichText::new(&card.name).strong(),
+                    &card.name,
+                    "Copy name",
+                );
+                if let Some(viewers) = card.live_viewers {
+                    ui.label(RichText::new("●").color(Color32::from_rgb(0xff, 0x30, 0x30)))
+                        .on_hover_text(format!("Live with {} viewers", localize_number(viewers)));
+                }
+                if let Some(localized) = &card.localized_name {
+                    ui.add_space(5.0);
+                    copyable(
+                        ui,
+                        RichText::new(localized).strong(),
+                        localized,
+                        "Copy localized name",
+                    );
+                }
+                ui.add_space(5.0);
+                let (label, copy) = &card.id_label;
+                copyable(
+                    ui,
+                    RichText::new(label).color(Color32::from_gray(0xaa)),
+                    copy,
+                    "Copy ID",
+                );
+                // The pin only exists when the card closes by itself.
+                if env.auto_close {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.toggle_value(&mut card.pinned, "📌")
+                            .on_hover_text("Pin window");
+                    });
+                }
+            });
+            ui.label(&card.followers);
+            let created = ui.label(&card.created);
+            if let Some(tip) = &card.created_tooltip {
+                created.on_hover_text(tip);
+            }
+            if let Some((text, tip)) = &card.followage {
+                ui.label(text).on_hover_text(tip);
+            }
+            if let Some(subage) = &card.subage {
+                ui.label(subage);
+            }
+        });
+    });
+    ui.separator();
+
+    // Second line: block, ignore highlights, whisper, usercard, (un)mod
+    // and (un)vip.
+    ui.horizontal(|ui| {
+        if !is_myself {
+            let mut blocked = card.blocked;
+            let enabled = card.loaded && !card.block_busy && env.my_login.is_some();
+            if ui
+                .add_enabled(enabled, egui::Checkbox::new(&mut blocked, "Block"))
+                .changed()
+            {
+                if blocked {
+                    card.confirm_block = true;
+                } else {
+                    card.block_busy = true;
+                    card.blocked = false;
+                    block_changes.push((card.id, false));
+                }
+            }
+
+            // Exact entries can be unticked; a regex match can't.
+            let exact = env
+                .blacklist
+                .iter()
+                .any(|b| !b.regex && b.pattern == card.user_name);
+            let by_regex = !exact && env.blacklist.iter().any(|b| b.is_match(&card.user_name));
+            let mut ignoring = exact;
+            let response = ui.add_enabled(
+                card.loaded && !by_regex,
+                egui::Checkbox::new(&mut ignoring, "Ignore highlights"),
+            );
+            let response = if by_regex {
+                response.on_disabled_hover_text("Name matched by regex")
+            } else {
+                response
+            };
+            if response.changed() {
+                actions.push(CardAction::IgnoreHighlights {
+                    user: card.user_name.clone(),
+                    ignore: ignoring,
+                });
+            }
+        }
+        if ui.button("Whisper").clicked() && !card.user_name.is_empty() {
+            actions.push(CardAction::Whisper {
+                split: card.split,
+                user: card.user_name.clone(),
+            });
+        }
+        // Not for special channels, where the URL would be invalid.
+        if !card.channel.starts_with('/') && ui.button("Usercard").clicked() {
+            open_url(&format!(
+                "https://www.twitch.tv/popout/{}/viewercard/{}",
+                card.channel, card.user_name
+            ));
+        }
+        if is_broadcaster && !is_myself {
+            for (label, cmd) in [
+                ("Mod", "/mod"),
+                ("Unmod", "/unmod"),
+                ("VIP", "/vip"),
+                ("Unvip", "/unvip"),
+            ] {
+                if ui.button(label).clicked() {
+                    actions.push(command(format!("{cmd} {}", card.user_name)));
+                }
+            }
+        }
+    });
+
+    // Third line: TimeoutWidget, for moderators.
+    if has_mod_rights && !is_myself {
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 16.0;
+            let titled = |ui: &mut egui::Ui, title: &str, add: &mut dyn FnMut(&mut egui::Ui)| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(title).color(Color32::from_gray(0xbb)));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        add(ui);
+                    });
+                });
+            };
+            let button = |text: &str| egui::Button::new(text).min_size(vec2(40.0, 32.0));
+            titled(ui, "Unban", &mut |ui| {
+                if ui.add(button("✔")).on_hover_text("Unban").clicked() {
+                    actions.push(command(format!("/unban {}", card.user_name)));
+                }
+            });
+            titled(ui, "Timeouts", &mut |ui| {
+                for b in env.timeout_buttons {
+                    let text = format!("{}{}", b.amount, b.unit);
+                    if ui.add(button(&text)).clicked() {
+                        actions.push(command(format!(
+                            "/timeout {} {}",
+                            card.user_name,
+                            timeout_seconds(b)
+                        )));
+                    }
+                }
+            });
+            titled(ui, "Ban", &mut |ui| {
+                if ui.add(button("🚫")).on_hover_text("Ban").clicked() {
+                    actions.push(command(format!("/ban {}", card.user_name)));
+                }
+            });
+        });
+    }
+    ui.separator();
+
+    // Fourth line: the user's latest messages in the channel.
+    let mut messages = Channel::new(&card.channel);
+    if let Some(source) = channel {
+        messages.messages = source
+            .messages
+            .iter()
+            .filter(|m| is_users_message(&card.user_name, m))
+            .cloned()
+            .collect();
+    }
+    if messages.messages.is_empty() {
+        ui.vertical_centered(|ui| ui.label("No recent messages"));
+    } else {
+        let size = ui.available_size().max(MESSAGES_MIN_SIZE);
+        ui.allocate_ui(size, |ui| {
+            ui.set_min_size(MESSAGES_MIN_SIZE);
+            let chat = view.show(
+                ui,
+                VIEW_ID_BASE - card.id,
+                &messages,
+                images,
+                badges,
+                badge_generation,
+            );
+            for action in chat {
+                actions.push(CardAction::Chat {
+                    split: card.split,
+                    action,
+                });
+            }
+        });
+    }
+
+    // The block confirmation (`QMessageBox::warning`).
+    if card.confirm_block {
+        let user = card.user_name.clone();
+        egui::Window::new(format!("Blocking {user}"))
+            .id(egui::Id::unique(("usercard-block", card.id)))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ui.ctx(), |ui| {
+                ui.label(format!(
+                    "Blocking {user} can cause unintended side-effects like unfollowing.\n\nAre you sure you want to block {user}?"
+                ));
+                ui.horizontal(|ui| {
+                    if ui.button("Yes").clicked() {
+                        card.confirm_block = false;
+                        card.block_busy = true;
+                        card.blocked = true;
+                        block_changes.push((card.id, true));
+                    }
+                    if ui.button("Cancel").clicked() {
+                        card.confirm_block = false;
+                    }
+                });
+            });
+    }
+}
+
+fn open_url(url: &str) {
+    if let Err(err) = webbrowser::open(url) {
+        tracing::warn!("could not open {url}: {err}");
+    }
+}
+
+/// `SplitInput::setWhisperTarget`: replaces a leading `/w name ` (or
+/// `.w name `) with one for `user`, or puts one in front.
+pub fn set_whisper_target(input: &str, user: &str) -> String {
+    let first = input.split(' ').next().unwrap_or_default();
+    let rest = if first == "/w" || first == ".w" {
+        let after_cmd = input[first.len()..].trim_start_matches(' ');
+        match after_cmd.find(' ') {
+            Some(i) => &after_cmd[i + 1..],
+            None => "",
+        }
+    } else {
+        input
+    };
+    format!("/w {user} {rest}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn localizes_numbers() {
+        assert_eq!(localize_number(0), "0");
+        assert_eq!(localize_number(999), "999");
+        assert_eq!(localize_number(1000), "1,000");
+        assert_eq!(localize_number(1_234_567), "1,234,567");
+    }
+
+    #[test]
+    fn converts_timeout_buttons() {
+        let b = |unit: &str, amount| TimeoutButton {
+            unit: unit.into(),
+            amount,
+        };
+        assert_eq!(timeout_seconds(&b("s", 1)), 1);
+        assert_eq!(timeout_seconds(&b("m", 10)), 600);
+        assert_eq!(timeout_seconds(&b("h", 1)), 3600);
+        assert_eq!(timeout_seconds(&b("d", 1)), 86400);
+        assert_eq!(timeout_seconds(&b("w", 2)), 1_209_600);
+    }
+
+    #[test]
+    fn sets_whisper_targets() {
+        assert_eq!(set_whisper_target("", "forsen"), "/w forsen ");
+        assert_eq!(
+            set_whisper_target("hi there", "forsen"),
+            "/w forsen hi there"
+        );
+        assert_eq!(
+            set_whisper_target("/w pajlada hi", "forsen"),
+            "/w forsen hi"
+        );
+        assert_eq!(set_whisper_target(".w  pajlada", "forsen"), "/w forsen ");
+    }
+
+    #[test]
+    fn finds_a_users_messages() {
+        let mut chat = Message::system("");
+        chat.kind = MessageKind::Chat;
+        chat.sender_login = Some("forsen".into());
+        assert!(is_users_message("Forsen", &chat));
+        assert!(!is_users_message("pajlada", &chat));
+        let timeout = Message::system("forsen has been timed out for 10m.");
+        assert!(is_users_message("forsen", &timeout));
+        let mut whisper = chat.clone();
+        whisper.whisper_to = Some("me".into());
+        assert!(!is_users_message("forsen", &whisper));
+    }
+}

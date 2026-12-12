@@ -21,6 +21,7 @@ mod images;
 mod settings_dialog;
 mod split_input;
 mod twitch_services;
+mod user_card;
 
 fn main() -> eframe::Result {
     tracing_subscriber::fmt()
