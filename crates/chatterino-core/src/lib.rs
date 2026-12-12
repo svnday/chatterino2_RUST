@@ -22,6 +22,7 @@ mod message;
 pub mod moderation;
 pub mod paths;
 pub mod recent_messages;
+pub mod search;
 pub mod send;
 pub mod split_header;
 pub mod theme;

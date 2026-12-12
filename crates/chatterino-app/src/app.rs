@@ -28,6 +28,7 @@ use crate::crash::LastRunCrashDialog;
 use crate::emotes::EmoteLoader;
 use crate::fonts::{self, FontSettings};
 use crate::images::ImageStore;
+use crate::search_popup::{SearchPopups, Source};
 use crate::settings_dialog::view::PageContext;
 use crate::settings_dialog::{Preference, SettingsDialog};
 use crate::split_input::{CompletionInput, InputAction, SplitInput};
@@ -105,6 +106,8 @@ enum SplitAction {
     ChangeChannel(SplitId),
     /// "Set filters…" (`Split::setFiltersDialog`).
     SetFilters(SplitId),
+    /// "Search…" (`Split::showSearch(true)`).
+    Search(SplitId),
     AddSibling(SplitId),
     /// The header was dragged far enough to pick the split up.
     StartDrag(SplitId),
@@ -325,6 +328,8 @@ pub struct ChatterinoApp {
     services: TwitchServices,
     /// Open user cards (`UserInfoPopup`).
     user_cards: UserCards,
+    /// Open `SearchPopup`s.
+    search_popups: SearchPopups,
     theme: Theme,
     themes: Vec<ThemeDescriptor>,
     /// Set while `/c2-theme-autoreload` is on.
@@ -457,6 +462,7 @@ impl ChatterinoApp {
             account_popup: false,
             settings_dialog: SettingsDialog::default(),
             user_cards,
+            search_popups: SearchPopups::default(),
             helix,
             services,
             theme: Theme::default(),
@@ -997,7 +1003,6 @@ impl ChatterinoApp {
         self.sync_channels();
     }
 
-    /// `SelectChannelDialog`, reduced to its Twitch "Channel" field.
     /// `SelectChannelFiltersDialog`: a checkbox per saved filter.
     fn select_filters_window(&mut self, ctx: &egui::Context) {
         let Some((id, selection)) = &mut self.select_filters else {
@@ -1051,6 +1056,7 @@ impl ChatterinoApp {
         }
     }
 
+    /// `SelectChannelDialog`, reduced to its Twitch "Channel" field.
     fn channel_dialog_window(&mut self) {
         let Some(dialog) = &mut self.channel_dialog else {
             return;
@@ -1201,6 +1207,59 @@ impl ChatterinoApp {
         match self.client.send_message(&channel.name, &text) {
             Ok(()) => channel.last_sent_message = text,
             Err(err) => channel.push(Message::system(&format!("Could not send: {err}"))),
+        }
+    }
+
+    /// `Split::showSearch`: `Some(split)` searches that split, `None` every
+    /// split except AutoMod ones.
+    fn show_search(&mut self, split: Option<SplitId>) {
+        let ids: Vec<SplitId> = match split {
+            Some(id) => vec![id],
+            None => self
+                .main_window()
+                .tabs
+                .iter()
+                .flat_map(|t| t.splits.splits())
+                .filter(|s| s.kind != "automod")
+                .map(|s| s.id)
+                .collect(),
+        };
+        let mut popups = std::mem::take(&mut self.search_popups);
+        let records = &self.filter_records;
+        let exclude_self = self.settings.get(&keys::EXCLUDE_USER_MESSAGES_FROM_FILTER);
+        let me = self.account.as_ref().map(|a| a.login.as_str());
+        let sources: Vec<Source<'_>> = ids
+            .iter()
+            .filter_map(|id| {
+                let split = self.find_split(*id)?;
+                let channel = self.state.channel(&split_channel_name(split)?)?;
+                let live = channel.live.status.live;
+                Some(Source {
+                    split: *id,
+                    channel: &channel.name,
+                    messages: channel
+                        .messages
+                        .iter()
+                        .filter(|m| {
+                            passes_split_filters(records, &split.filters, exclude_self, me, live, m)
+                        })
+                        .collect(),
+                })
+            })
+            .collect();
+        popups.open(&sources, "");
+        self.search_popups = popups;
+    }
+
+    fn search_popups_ui(&mut self, ctx: &egui::Context) {
+        let actions = self.search_popups.show(
+            ctx,
+            &mut self.images,
+            &self.emotes.badges,
+            self.emotes.badge_generation,
+        );
+        for (split, action) in actions {
+            self.chat_action(split, action);
         }
     }
 
@@ -1611,6 +1670,7 @@ impl ChatterinoApp {
                 SplitAction::ChangeChannel(id) => {
                     self.open_channel_dialog(id, "Change channel", false)
                 }
+                SplitAction::Search(id) => self.show_search(Some(id)),
                 SplitAction::SetFilters(id) => {
                     let current = self.find_split(id).map(|s| s.filters.clone());
                     self.select_filters = current.map(|f| (id, f));
@@ -1668,11 +1728,7 @@ impl ChatterinoApp {
         rect: egui::Rect,
     ) -> Option<SplitAction> {
         let split = self.find_split(id)?.clone();
-        let channel_name = match split.kind.as_str() {
-            "mentions" => Some(MENTIONS_CHANNEL.to_owned()),
-            "whispers" => Some(WHISPERS_CHANNEL.to_owned()),
-            _ => split.twitch_channel().map(|c| Channel::new(c).name),
-        };
+        let channel_name = split_channel_name(&split);
         let mut action = None;
         let focused = self.focused == Some(id);
 
@@ -1783,6 +1839,10 @@ impl ChatterinoApp {
                 action = Some(SplitAction::ChangeChannel(id));
                 ui.close();
             }
+            if ui.button("Search…").clicked() {
+                action = Some(SplitAction::Search(id));
+                ui.close();
+            }
             if ui.button("Set filters…").clicked() {
                 action = Some(SplitAction::SetFilters(id));
                 ui.close();
@@ -1870,23 +1930,13 @@ impl ChatterinoApp {
             let me = self.account.as_ref().map(|a| a.login.clone());
             let live = channel.live.status.live;
             let include = |m: &chatterino_core::Message| {
-                if exclude_self
-                    && me.as_deref().is_some_and(|me| {
-                        m.sender_login
-                            .as_deref()
-                            .is_some_and(|l| l.eq_ignore_ascii_case(me))
-                    })
-                {
-                    return true;
-                }
-                chatterino_core::filters::filter_set_passes(
+                passes_split_filters(
                     records,
                     &split.filters,
-                    &chatterino_core::filters::MessageContext {
-                        message: m,
-                        channel_live: live,
-                        watching: None,
-                    },
+                    exclude_self,
+                    me.as_deref(),
+                    live,
+                    m,
                 )
             };
             let generation = {
@@ -2042,6 +2092,8 @@ impl eframe::App for ChatterinoApp {
         self.apply_highlight_settings();
         self.apply_appearance_settings();
         self.chat_view.fade_history = self.settings.get(&keys::FADE_MESSAGE_HISTORY);
+        self.search_popups
+            .set_fade_history(self.chat_view.fade_history);
         self.state.moderation = moderation_options(&self.settings);
         if let Some(dialog) = &self.crash_dialog
             && !dialog.show(&self.ctx)
@@ -2100,6 +2152,17 @@ impl eframe::App for ChatterinoApp {
         self.login_window();
         self.channel_dialog_window();
         self.select_filters_window(ui.ctx());
+        // Ctrl+F / Ctrl+Shift+F: the default "showSearch" and
+        // "showGlobalSearch" split hotkeys.
+        if let Some(shift) = ui.input(|i| {
+            (i.modifiers.command && i.key_pressed(egui::Key::F)).then_some(i.modifiers.shift)
+        }) {
+            if shift {
+                self.show_search(None);
+            } else if let Some(id) = self.focused {
+                self.show_search(Some(id));
+            }
+        }
         // Ctrl+P: the default "openSettings" window hotkey.
         if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::P)) {
             self.open_settings(Preference::None);
@@ -2135,6 +2198,7 @@ impl eframe::App for ChatterinoApp {
             .frame(egui::Frame::NONE)
             .show(ui, |ui| self.split_container(ui));
         self.user_cards_ui(&ctx);
+        self.search_popups_ui(&ctx);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -2450,6 +2514,46 @@ fn visuals(theme: &Theme) -> egui::Visuals {
     v.widgets.inactive.fg_stroke.color = rgba(regular.text);
     v.widgets.hovered.weak_bg_fill = rgba(regular.backgrounds.hover);
     v
+}
+
+/// The channel a split shows messages from.
+fn split_channel_name(split: &Split) -> Option<String> {
+    match split.kind.as_str() {
+        "mentions" => Some(MENTIONS_CHANNEL.to_owned()),
+        "whispers" => Some(WHISPERS_CHANNEL.to_owned()),
+        _ => split.twitch_channel().map(|c| Channel::new(c).name),
+    }
+}
+
+/// `ChannelView::shouldIncludeMessage`: the split's channel filters, with
+/// the user's own messages let through when "Do not filter my own
+/// messages" is on.
+fn passes_split_filters(
+    records: &[chatterino_core::filters::FilterRecord],
+    filters: &[String],
+    exclude_self: bool,
+    me: Option<&str>,
+    live: bool,
+    m: &chatterino_core::Message,
+) -> bool {
+    if exclude_self
+        && me.is_some_and(|me| {
+            m.sender_login
+                .as_deref()
+                .is_some_and(|l| l.eq_ignore_ascii_case(me))
+        })
+    {
+        return true;
+    }
+    chatterino_core::filters::filter_set_passes(
+        records,
+        filters,
+        &chatterino_core::filters::MessageContext {
+            message: m,
+            channel_live: live,
+            watching: None,
+        },
+    )
 }
 
 #[cfg(test)]

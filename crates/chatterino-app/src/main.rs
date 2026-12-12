@@ -22,6 +22,7 @@ mod emote_popup;
 mod emotes;
 mod fonts;
 mod images;
+mod search_popup;
 mod settings_dialog;
 mod split_input;
 mod twitch_services;
