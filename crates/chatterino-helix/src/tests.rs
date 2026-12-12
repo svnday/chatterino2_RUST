@@ -379,6 +379,75 @@ async fn unban_delete_and_automod() {
 }
 
 #[tokio::test]
+async fn moderators_and_vips_are_classified_like_cpp() {
+    let (helix, seen) = helix(Box::new(|req| {
+        let id = req.target.split("user_id=").nth(1).unwrap_or("");
+        match (req.method.as_str(), req.target.split('?').next().unwrap(), id) {
+            ("POST", "/moderation/moderators", "mod") => error(400, "user is already a mod"),
+            ("POST", "/moderation/moderators", "vip") => error(422, "user is a vip"),
+            ("POST", "/moderation/moderators", "scope") => {
+                error(401, "Missing scope: channel:manage:moderators")
+            }
+            ("DELETE", "/moderation/moderators", "x") => error(400, "user is not a mod"),
+            ("POST", "/channels/vips", "x") => {
+                error(401, "The ID in broadcaster_id must match the user ID found in the request's OAuth token.")
+            }
+            ("DELETE", "/channels/vips", "x") => error(422, "The user is not a VIP"),
+            (_, _, "slow") => error(429, "slow down"),
+            _ => (204, String::new()),
+        }
+    }))
+    .await;
+    helix.add_channel_moderator("1", "3").await.unwrap();
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0].method, "POST");
+        assert_eq!(
+            seen[0].target,
+            "/moderation/moderators?broadcaster_id=1&user_id=3"
+        );
+    }
+    let kind = |r: Result<(), Error>| r.unwrap_err().kind;
+    assert_eq!(
+        kind(helix.add_channel_moderator("1", "mod").await),
+        ErrorKind::TargetAlreadyModded
+    );
+    assert_eq!(
+        kind(helix.add_channel_moderator("1", "vip").await),
+        ErrorKind::TargetIsVIP
+    );
+    assert_eq!(
+        kind(helix.add_channel_moderator("1", "scope").await),
+        ErrorKind::UserMissingScope
+    );
+    assert_eq!(
+        kind(helix.add_channel_moderator("1", "slow").await),
+        ErrorKind::Ratelimited
+    );
+    helix.remove_channel_moderator("1", "3").await.unwrap();
+    assert_eq!(
+        kind(helix.remove_channel_moderator("1", "x").await),
+        ErrorKind::TargetNotModded
+    );
+    helix.add_channel_vip("1", "3").await.unwrap();
+    assert_eq!(
+        seen.lock().unwrap().last().unwrap().target,
+        "/channels/vips?broadcaster_id=1&user_id=3"
+    );
+    assert_eq!(
+        kind(helix.add_channel_vip("1", "x").await),
+        ErrorKind::UserNotAuthorized
+    );
+    helix.remove_channel_vip("1", "3").await.unwrap();
+    assert_eq!(seen.lock().unwrap().last().unwrap().method, "DELETE");
+    let err = helix.remove_channel_vip("1", "x").await.unwrap_err();
+    assert_eq!(
+        (err.kind, err.message.as_str()),
+        (ErrorKind::Forwarded, "The user is not a VIP")
+    );
+}
+
+#[tokio::test]
 async fn network_errors_are_unknown() {
     // Nothing listens on this port.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

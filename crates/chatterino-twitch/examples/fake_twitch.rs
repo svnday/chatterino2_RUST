@@ -264,27 +264,31 @@ mod mirror {
             // Helix users and followers, and IVR's sub age, for user cards.
             p if p.starts_with("/api.twitch.tv/helix/users?") => {
                 let query = p.split_once('?').map_or("", |(_, q)| q);
-                let param = |key: &str| {
-                    query
-                        .split('&')
-                        .find_map(|kv| kv.strip_prefix(key))
-                        .unwrap_or_default()
-                        .to_lowercase()
-                };
-                let (id, login) = match (param("id="), param("login=")) {
-                    (id, _) if id == "1" => ("1".to_owned(), "pajlada".to_owned()),
-                    (id, login) if login.is_empty() => (id.clone(), format!("user{id}")),
-                    (_, login) if login == "pajlada" => ("1".to_owned(), login),
-                    (_, login) => ("4242".to_owned(), login),
-                };
-                let display = match login.as_str() {
-                    "pajlada" => "Pajlada".to_owned(),
-                    "chatter" => "チャッター".to_owned(),
-                    l => l.to_owned(),
-                };
-                json(format!(
-                    r#"{{"data":[{{"id":"{id}","login":"{login}","display_name":"{display}","type":"","broadcaster_type":"","description":"","profile_image_url":"https://static-cdn.jtvnw.net/jtv_user_pictures/{login}-profile_image-300x300.png","offline_image_url":"","view_count":0,"created_at":"2015-05-02T17:47:43Z"}}]}}"#
-                ))
+                // One user per `id=` and `login=` parameter, like Helix.
+                let users: Vec<String> = query
+                    .split('&')
+                    .filter_map(|kv| {
+                        let (id, login) = if let Some(id) = kv.strip_prefix("id=") {
+                            match id {
+                                "1" => ("1".to_owned(), "pajlada".to_owned()),
+                                id => (id.to_owned(), format!("user{id}")),
+                            }
+                        } else {
+                            let login = kv.strip_prefix("login=")?.to_lowercase();
+                            let id = if login == "pajlada" { "1" } else { "4242" };
+                            (id.to_owned(), login)
+                        };
+                        let display = match login.as_str() {
+                            "pajlada" => "Pajlada".to_owned(),
+                            "chatter" => "チャッター".to_owned(),
+                            l => l.to_owned(),
+                        };
+                        Some(format!(
+                            r#"{{"id":"{id}","login":"{login}","display_name":"{display}","type":"","broadcaster_type":"","description":"","profile_image_url":"https://static-cdn.jtvnw.net/jtv_user_pictures/{login}-profile_image-300x300.png","offline_image_url":"","view_count":0,"created_at":"2015-05-02T17:47:43Z"}}"#
+                        ))
+                    })
+                    .collect();
+                json(format!(r#"{{"data":[{}]}}"#, users.join(",")))
             }
             p if p.starts_with("/api.twitch.tv/helix/channels/followers?") => json(if p.contains("user_id=") {
                 r#"{"total":12345,"data":[{"user_id":"4242","user_login":"x","user_name":"x","followed_at":"2021-03-04T05:06:07Z"}],"pagination":{}}"#.into()
@@ -294,6 +298,16 @@ mod mirror {
             p if p.starts_with("/api.ivr.fi/v2/twitch/subage/") => json(
                 r#"{"statusHidden":false,"followedAt":null,"meta":{"type":"paid","tier":"1","endsAt":null,"renewsAt":null,"giftMeta":null},"cumulative":{"months":14,"start":null,"end":null},"streak":null}"#.into(),
             ),
+            // Moderation (`/ban`, `/timeout`, `/mod`, `/vip` ...): banning
+            // the broadcaster (user 1) fails like on Twitch, see `status`.
+            p if p.starts_with("/api.twitch.tv/helix/moderation/bans?") && p.contains("user_id=1") => json(
+                r#"{"error":"Bad Request","status":400,"message":"The user specified in the user_id field may not be banned."}"#.into(),
+            ),
+            p if p.starts_with("/api.twitch.tv/helix/moderation/")
+                || p.starts_with("/api.twitch.tv/helix/channels/vips?") =>
+            {
+                json(r#"{"data":[]}"#.into())
+            }
             p if p.starts_with("/api.twitch.tv/helix/channels?") => json(
                 r#"{"data":[{"broadcaster_id":"1","broadcaster_login":"pajlada","broadcaster_name":"Pajlada","broadcaster_language":"en","game_id":"509658","game_name":"Just Chatting","title":"Rewriting Chatterino in Rust","delay":0}]}"#.into(),
             ),
@@ -400,11 +414,20 @@ mod mirror {
                     return;
                 };
                 let request = String::from_utf8_lossy(&buf[..n]);
-                let path = request.split(' ').nth(1).unwrap_or("/").to_owned();
+                let mut path = request.split(' ').nth(1).unwrap_or("/").to_owned();
+                // Bans name their target in the JSON body.
+                if request.contains(r#""user_id":"1""#) {
+                    path.push_str("&user_id=1");
+                }
                 let response = match respond(&path) {
                     Some((body, kind)) => {
+                        let status = if body.starts_with(br#"{"error""#) {
+                            "400 Bad Request"
+                        } else {
+                            "200 OK"
+                        };
                         let mut r = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                             body.len()
                         )
                         .into_bytes();

@@ -19,6 +19,10 @@ pub enum ErrorKind {
     TargetBanned,
     CannotBanUser,
     TargetNotBanned,
+    // Moderators
+    TargetAlreadyModded,
+    TargetIsVIP,
+    TargetNotModded,
     // Messages
     MessageUnavailable,
     // AutoMod

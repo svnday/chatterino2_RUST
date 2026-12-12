@@ -116,6 +116,23 @@ fn classify_scope_or_forward(status: u16, message: &str) -> ErrorKind {
     }
 }
 
+/// The 401 handling shared by the moderator and VIP endpoints: missing
+/// scope, "incorrect user authorization" (and, for VIPs, "the id in
+/// broadcaster_id must match the user id") mean not authorized, the rest
+/// is forwarded.
+fn classify_401(message: &str, broadcaster_mismatch: bool) -> ErrorKind {
+    if starts_with_ci(message, "Missing scope") {
+        ErrorKind::UserMissingScope
+    } else if message.eq_ignore_ascii_case("incorrect user authorization")
+        || (broadcaster_mismatch
+            && starts_with_ci(message, "the id in broadcaster_id must match the user id"))
+    {
+        ErrorKind::UserNotAuthorized
+    } else {
+        ErrorKind::Forwarded
+    }
+}
+
 impl Helix {
     /// A client for the real Helix API (or `CHATTERINO_MIRROR`'s copy of
     /// it), with no account yet.
@@ -603,6 +620,125 @@ impl Helix {
                 })
             })?;
         warn_unexpected_status("unbanning a user", response.status, 204);
+        Ok(())
+    }
+
+    /// `Helix::addChannelModerator`.
+    /// <https://dev.twitch.tv/docs/api/reference#add-channel-moderator>
+    ///
+    /// Errors: `TargetAlreadyModded`, `TargetIsVIP`, `UserMissingScope`,
+    /// `UserNotAuthorized`, `Ratelimited`, `Forwarded`, `Unknown`.
+    pub async fn add_channel_moderator(
+        &self,
+        broadcaster_id: &str,
+        user_id: &str,
+    ) -> Result<(), Error> {
+        let response = self
+            .send(self.request(
+                Method::POST,
+                "moderation/moderators",
+                &[("broadcaster_id", broadcaster_id), ("user_id", user_id)],
+            ))
+            .await
+            .map_err(|f| {
+                f.into_error(|status, message| match status {
+                    401 => classify_401(message, false),
+                    400 if message.eq_ignore_ascii_case("user is already a mod") => {
+                        ErrorKind::TargetAlreadyModded
+                    }
+                    400 => ErrorKind::Forwarded,
+                    422 => ErrorKind::TargetIsVIP,
+                    429 => ErrorKind::Ratelimited,
+                    _ => ErrorKind::Unknown,
+                })
+            })?;
+        warn_unexpected_status("adding a moderator", response.status, 204);
+        Ok(())
+    }
+
+    /// `Helix::removeChannelModerator`.
+    /// <https://dev.twitch.tv/docs/api/reference#remove-channel-moderator>
+    ///
+    /// Errors: `TargetNotModded`, `UserMissingScope`, `UserNotAuthorized`,
+    /// `Ratelimited`, `Forwarded`, `Unknown`.
+    pub async fn remove_channel_moderator(
+        &self,
+        broadcaster_id: &str,
+        user_id: &str,
+    ) -> Result<(), Error> {
+        let response = self
+            .send(self.request(
+                Method::DELETE,
+                "moderation/moderators",
+                &[("broadcaster_id", broadcaster_id), ("user_id", user_id)],
+            ))
+            .await
+            .map_err(|f| {
+                f.into_error(|status, message| match status {
+                    400 if message.eq_ignore_ascii_case("user is not a mod") => {
+                        ErrorKind::TargetNotModded
+                    }
+                    400 => ErrorKind::Forwarded,
+                    401 => classify_401(message, false),
+                    429 => ErrorKind::Ratelimited,
+                    _ => ErrorKind::Unknown,
+                })
+            })?;
+        warn_unexpected_status("unmodding user", response.status, 204);
+        Ok(())
+    }
+
+    /// `Helix::addChannelVIP`.
+    /// <https://dev.twitch.tv/docs/api/reference#add-channel-vip>
+    ///
+    /// Errors: `UserMissingScope`, `UserNotAuthorized`, `Ratelimited`,
+    /// `Forwarded`, `Unknown`.
+    pub async fn add_channel_vip(&self, broadcaster_id: &str, user_id: &str) -> Result<(), Error> {
+        let response = self
+            .send(self.request(
+                Method::POST,
+                "channels/vips",
+                &[("broadcaster_id", broadcaster_id), ("user_id", user_id)],
+            ))
+            .await
+            .map_err(|f| {
+                f.into_error(|status, message| match status {
+                    400 | 409 | 422 | 425 => ErrorKind::Forwarded,
+                    401 => classify_401(message, true),
+                    429 => ErrorKind::Ratelimited,
+                    _ => ErrorKind::Unknown,
+                })
+            })?;
+        warn_unexpected_status("adding channel VIP", response.status, 204);
+        Ok(())
+    }
+
+    /// `Helix::removeChannelVIP`.
+    /// <https://dev.twitch.tv/docs/api/reference#remove-channel-vip>
+    ///
+    /// Errors: `UserMissingScope`, `UserNotAuthorized`, `Ratelimited`,
+    /// `Forwarded`, `Unknown`.
+    pub async fn remove_channel_vip(
+        &self,
+        broadcaster_id: &str,
+        user_id: &str,
+    ) -> Result<(), Error> {
+        let response = self
+            .send(self.request(
+                Method::DELETE,
+                "channels/vips",
+                &[("broadcaster_id", broadcaster_id), ("user_id", user_id)],
+            ))
+            .await
+            .map_err(|f| {
+                f.into_error(|status, message| match status {
+                    400 | 409 | 422 => ErrorKind::Forwarded,
+                    401 => classify_401(message, true),
+                    429 => ErrorKind::Ratelimited,
+                    _ => ErrorKind::Unknown,
+                })
+            })?;
+        warn_unexpected_status("removing channel VIP", response.status, 204);
         Ok(())
     }
 
