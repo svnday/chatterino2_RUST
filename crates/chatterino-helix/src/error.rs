@@ -28,6 +28,11 @@ pub enum ErrorKind {
     // AutoMod
     MessageAlreadyProcessed,
     MessageNotFound,
+    // EventSub subscriptions
+    BadRequest,
+    Forbidden,
+    /// The websocket session is gone (`NoSession`).
+    NoSession,
 }
 
 /// A failed Helix request.

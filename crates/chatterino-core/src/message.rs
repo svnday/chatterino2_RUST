@@ -69,6 +69,12 @@ pub struct Message {
     pub timeout_user: Option<String>,
     /// `Message::count`: how many times a timeout or clear was stacked.
     pub count: u32,
+    /// `MessageFlag::PubSub`: a moderation line from EventSub (with the
+    /// moderator's name), which replaces the IRC line for the same timeout.
+    pub pubsub: bool,
+    /// `MessageFlag::Untimeout`: an unban or untimeout, which stops
+    /// timeouts before it from stacking with later ones.
+    pub untimeout: bool,
 }
 
 impl Message {
@@ -118,6 +124,8 @@ impl Message {
             moderation_action: false,
             timeout_user: None,
             count: 1,
+            pubsub: false,
+            untimeout: false,
         }
     }
 
@@ -158,6 +166,8 @@ impl Message {
             moderation_action: false,
             timeout_user: None,
             count: 1,
+            pubsub: false,
+            untimeout: false,
         }
     }
 }

@@ -368,7 +368,10 @@ impl ChatterinoApp {
             cc.egui_ctx.clone(),
             &settings,
         );
-        services.set_user_id(account.as_ref().map_or("", |a| a.user_id.as_str()));
+        services.set_account(
+            account.as_ref().map_or("", |a| a.user_id.as_str()),
+            account.as_ref().map_or("", |a| a.login.as_str()),
+        );
 
         let mut ids = Ids::default();
         let layout_path = settings_dir().map(|d| d.join(WINDOW_LAYOUT_FILENAME));
@@ -447,8 +450,10 @@ impl ChatterinoApp {
         self.events = events;
         self.emotes.set_auth(account.as_ref().and_then(helix_auth));
         update_helix(&self.helix, account.as_ref());
-        self.services
-            .set_user_id(account.as_ref().map_or("", |a| a.user_id.as_str()));
+        self.services.set_account(
+            account.as_ref().map_or("", |a| a.user_id.as_str()),
+            account.as_ref().map_or("", |a| a.login.as_str()),
+        );
         self.account = account;
         self.state.connected = false;
         self.state.status = "Connecting...".to_owned();
@@ -1808,7 +1813,8 @@ impl eframe::App for ChatterinoApp {
                 .on_event(&event, &mut self.state, &self.settings);
             self.state.apply(&event);
         }
-        self.services.poll(&mut self.state);
+        self.services
+            .poll(&mut self.state, &moderation_options(&self.settings));
         // MessageBuilder::triggerHighlights -> WindowManager::sendAlert:
         // flash the taskbar. Sounds come with the sound backend.
         if self.state.alerts.drain(..).any(|a| a.window_alert) {

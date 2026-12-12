@@ -710,6 +710,7 @@ version = "0.1.0"
 dependencies = [
  "arboard",
  "chatterino-core",
+ "chatterino-eventsub",
  "chatterino-helix",
  "chatterino-liveupdates",
  "chatterino-providers",
@@ -752,6 +753,23 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "tracing",
+]
+
+[[package]]
+name = "chatterino-eventsub"
+version = "0.1.0"
+dependencies = [
+ "chatterino-helix",
+ "chatterino-providers",
+ "chatterino-twitch",
+ "chrono",
+ "fastrand",
+ "futures-util",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
 ]
 
 [[package]]

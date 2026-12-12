@@ -849,5 +849,8 @@ fn first_or_not_found<T>(items: Vec<T>) -> Result<T, Error> {
     })
 }
 
+mod eventsub;
+pub use eventsub::SubscriptionRequest;
+
 #[cfg(test)]
 mod tests;
