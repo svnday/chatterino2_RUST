@@ -186,6 +186,10 @@ pub struct ChatView {
     menu: Option<MenuTarget>,
     /// `fadeMessageHistory`: draw history from recent-messages faded.
     pub fade_history: bool,
+    /// A search popup's view (`ChannelView::Context::Search`): its channel
+    /// never ignores highlights, and with several channels (`Some(true)`)
+    /// messages show their channel name.
+    pub search: Option<bool>,
     colors: Colors,
     fonts: ChatFonts,
 }
@@ -213,6 +217,7 @@ impl Default for ChatView {
         Self {
             splits: HashMap::new(),
             cleared_before: HashMap::new(),
+            search: None,
             filtered: HashMap::new(),
             menu: None,
             fade_history: false,
@@ -320,9 +325,9 @@ impl ChatView {
                     badges,
                     channel: &channel.name,
                     // Channel::shouldIgnoreHighlights
-                    ignore_highlights: channel.is_special(),
+                    ignore_highlights: self.search.is_none() && channel.is_special(),
                     // ChannelView: MessageElementFlag::ChannelName
-                    show_channel_name: channel.name == MENTIONS_CHANNEL,
+                    show_channel_name: self.search.unwrap_or(channel.name == MENTIONS_CHANNEL),
                     colors,
                     fonts,
                     width,

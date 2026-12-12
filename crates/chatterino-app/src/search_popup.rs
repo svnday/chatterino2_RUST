@@ -1,0 +1,231 @@
+//! The search popup: a window that searches a snapshot of one split's
+//! messages (Ctrl+F, "Search…") or every split's (Ctrl+Shift+F).
+//!
+//! Ported from `widgets/helper/SearchPopup.cpp` and `Split::showSearch`.
+
+use std::hash::{Hash, Hasher};
+
+use chatterino_core::{Channel, Message, search};
+use eframe::egui;
+
+use crate::chat_view::{ChatAction, ChatView};
+use crate::emotes::Badges;
+use crate::images::ImageStore;
+
+/// View ids for popups, kept apart from splits and user cards.
+const VIEW_ID_BASE: u64 = u64::MAX / 4;
+
+/// One searched channel: the split it is shown in and its messages, with
+/// the split's channel filters already applied.
+pub struct Source<'a> {
+    pub split: u64,
+    pub channel: &'a str,
+    pub messages: Vec<&'a Message>,
+}
+
+struct Popup {
+    id: u64,
+    title: String,
+    /// The split actions such as opening a user card go to.
+    split: u64,
+    snapshot: Channel,
+    view: ChatView,
+    query: String,
+    predicates: Vec<search::Predicate>,
+    focus: bool,
+    open: bool,
+}
+
+#[derive(Default)]
+pub struct SearchPopups {
+    popups: Vec<Popup>,
+    next_id: u64,
+}
+
+/// `SearchPopup::buildSnapshot`: one channel's messages as they are, or
+/// every channel's without duplicates, sorted by time.
+fn build_snapshot(sources: &[Source<'_>]) -> Vec<Message> {
+    if let [source] = sources {
+        return source.messages.iter().map(|m| (*m).clone()).collect();
+    }
+    let mut all: Vec<Message> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for source in sources {
+        for m in &source.messages {
+            // deduplicateMessages: the same channel in two splits.
+            let key = m.id.clone().unwrap_or_else(|| {
+                format!(
+                    "{}\u{0}{}\u{0}{}",
+                    m.channel,
+                    m.time.timestamp_nanos_opt().unwrap_or(0),
+                    m.text
+                )
+            });
+            if seen.insert(key) {
+                all.push((*m).clone());
+            }
+        }
+    }
+    all.sort_by_key(|m| m.time);
+    all
+}
+
+impl SearchPopups {
+    /// `Split::showSearch`. `initial` is the selected text, if any.
+    pub fn open(&mut self, sources: &[Source<'_>], initial: &str) {
+        let Some(first) = sources.first() else {
+            return;
+        };
+        self.next_id += 1;
+        let names: Vec<String> = sources.iter().map(|s| s.channel.to_owned()).collect();
+        let multi = sources.len() > 1;
+        let mut snapshot = Channel::new(if multi { "multichannel" } else { first.channel });
+        for (seq, mut m) in build_snapshot(sources).into_iter().enumerate() {
+            // Positions are only unique within one channel.
+            m.seq = seq as u64;
+            snapshot.messages.push_back(m);
+        }
+        let mut view = ChatView::default();
+        view.search = Some(multi);
+        let query = initial.trim().to_owned();
+        self.popups.push(Popup {
+            id: self.next_id,
+            title: search::window_title(&names),
+            split: first.split,
+            snapshot,
+            view,
+            predicates: search::parse_predicates(&query),
+            query,
+            focus: true,
+            open: true,
+        });
+    }
+
+    pub fn set_fade_history(&mut self, fade: bool) {
+        for p in &mut self.popups {
+            p.view.fade_history = fade;
+        }
+    }
+
+    /// Draws every popup; returns the chat actions with the split they
+    /// belong to.
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        images: &mut ImageStore,
+        badges: &Badges,
+        badge_generation: u64,
+    ) -> Vec<(u64, ChatAction)> {
+        let mut actions = Vec::new();
+        for popup in &mut self.popups {
+            let mut open = popup.open;
+            egui::Window::new(&popup.title)
+                .id(egui::Id::unique(("search-popup", popup.id)))
+                .open(&mut open)
+                .default_size([400.0, 600.0])
+                .resizable(true)
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    let input = ui.add(
+                        egui::TextEdit::singleline(&mut popup.query)
+                            .hint_text("Type to search")
+                            .desired_width(f32::INFINITY),
+                    );
+                    if popup.focus {
+                        input.request_focus();
+                        popup.focus = false;
+                    }
+                    if input.changed() {
+                        popup.predicates = search::parse_predicates(&popup.query);
+                    }
+                    // The "delete" popup hotkey (Escape) closes it.
+                    if input.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        popup.open = false;
+                    }
+                    ui.add_space(4.0);
+                    let generation = {
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        popup.query.hash(&mut h);
+                        h.finish()
+                    };
+                    let predicates = &popup.predicates;
+                    let include = |m: &Message| search::matches(predicates, m);
+                    let size = ui.available_size().max(egui::vec2(300.0, 200.0));
+                    ui.allocate_ui(size, |ui| {
+                        let chat = popup.view.show(
+                            ui,
+                            VIEW_ID_BASE - popup.id,
+                            &popup.snapshot,
+                            images,
+                            badges,
+                            badge_generation,
+                            Some((&include, generation)),
+                        );
+                        actions.extend(chat.into_iter().map(|a| (popup.split, a)));
+                    });
+                });
+            popup.open &= open;
+        }
+        self.popups.retain(|p| p.open);
+        actions
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn msg(channel: &str, id: &str, secs: i64) -> Message {
+        let mut m = Message::system(id);
+        m.id = Some(id.to_owned());
+        m.channel = channel.to_owned();
+        m.time = chrono::DateTime::from_timestamp(secs, 0).unwrap().into();
+        m
+    }
+
+    #[test]
+    fn snapshots_dedupe_and_sort() {
+        let (a1, a2, b1) = (msg("a", "1", 10), msg("a", "2", 30), msg("b", "3", 20));
+        let sources = [
+            Source {
+                split: 1,
+                channel: "a",
+                messages: vec![&a1, &a2],
+            },
+            Source {
+                split: 2,
+                channel: "b",
+                messages: vec![&b1],
+            },
+            Source {
+                split: 3,
+                channel: "a",
+                messages: vec![&a1, &a2],
+            },
+        ];
+        let ids: Vec<_> = build_snapshot(&sources)
+            .into_iter()
+            .map(|m| m.id.unwrap())
+            .collect();
+        assert_eq!(ids, ["1", "3", "2"]);
+    }
+
+    #[test]
+    fn opens_with_a_title_and_query() {
+        let a1 = msg("forsen", "1", 10);
+        let mut popups = SearchPopups::default();
+        popups.open(
+            &[Source {
+                split: 1,
+                channel: "forsen",
+                messages: vec![&a1],
+            }],
+            "  from:x ",
+        );
+        let p = &popups.popups[0];
+        assert_eq!(p.title, "Searching in forsen's history");
+        assert_eq!(p.query, "from:x");
+        assert_eq!(p.snapshot.messages.len(), 1);
+        assert_eq!(p.view.search, Some(false));
+    }
+}
