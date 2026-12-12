@@ -195,6 +195,9 @@ impl Channel {
             if s.time < minimum_time {
                 break;
             }
+            if s.untimeout && s.timeout_user == user {
+                break;
+            }
             if style == TimeoutStackStyle::DontStackBeyondUserMessage
                 && s.sender_login.is_some()
                 && s.sender_login == user
@@ -204,6 +207,17 @@ impl Channel {
                 break;
             }
             if s.timeout && s.timeout_user == user {
+                // An EventSub line (with the moderator) replaces the IRC one,
+                // and an IRC line after an EventSub one is dropped.
+                if message.pubsub && !s.pubsub {
+                    self.replace_at(i, message.clone());
+                    add = false;
+                    break;
+                }
+                if !message.pubsub && s.pubsub {
+                    add = false;
+                    break;
+                }
                 if style == TimeoutStackStyle::DontStack {
                     break;
                 }
@@ -217,6 +231,7 @@ impl Channel {
                 replacement.timeout = true;
                 replacement.timeout_user = user.clone();
                 replacement.count = count;
+                replacement.pubsub = message.pubsub;
                 self.replace_at(i, replacement);
                 add = false;
                 break;
@@ -256,7 +271,21 @@ impl Channel {
                 }
                 continue;
             }
-            let replacement = clear_chat_message(s.count + 1, message.time);
+            if s.pubsub != message.pubsub {
+                continue;
+            }
+            if style == TimeoutStackStyle::DontStackBeyondUserMessage
+                && s.pubsub
+                && s.timeout_user != message.timeout_user
+            {
+                break;
+            }
+            let replacement = if message.pubsub {
+                let actor = message.timeout_user.as_deref().unwrap_or_default();
+                crate::eventsub::clear_chat_message(actor, s.count + 1, message.time)
+            } else {
+                clear_chat_message(s.count + 1, message.time)
+            };
             self.replace_at(i, replacement);
             return;
         }

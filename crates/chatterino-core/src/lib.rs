@@ -8,6 +8,7 @@ pub mod color;
 pub mod commands;
 pub mod completion;
 pub mod emote_popup;
+pub mod eventsub;
 pub mod format_time;
 pub mod highlights;
 pub mod ignores;

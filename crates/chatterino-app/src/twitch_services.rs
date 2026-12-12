@@ -12,6 +12,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use chatterino_core::ChatState;
+use chatterino_core::moderation::ModerationOptions;
 use chatterino_core::recent_messages::{self, HistoryRequest};
 use chatterino_helix::{ChannelInfo, Helix, Stream};
 use chatterino_liveupdates::{BttvLiveUpdates, SeventvEventApi, bttv, seventv};
@@ -71,6 +72,7 @@ enum Update {
         result: Result<(EmoteMap, String), String>,
     },
     Bttv(bttv::Event),
+    EventSub(chatterino_eventsub::Notification),
     Seventv(seventv::Event),
     /// A system message from a finished command (`addSystemMessage` in a
     /// Helix callback).
@@ -103,6 +105,12 @@ pub struct TwitchServices {
     seventv_channels: HashMap<String, seventv_emotes::ChannelInfo>,
     /// Our user ID, for BTTV's `broadcast_me`; empty when anonymous.
     user_id: String,
+    /// Our login, for broadcaster rights in our own channel.
+    login: String,
+    eventsub: chatterino_eventsub::EventSub,
+    /// The EventSub subscriptions we hold (`eventSub*Handle`s).
+    eventsub_subscriptions: std::collections::BTreeSet<chatterino_helix::SubscriptionRequest>,
+    moderation: ModerationOptions,
 }
 
 impl TwitchServices {
@@ -125,6 +133,17 @@ impl TwitchServices {
             forward(&runtime, events, tx.clone(), ctx.clone(), Update::Seventv);
             api
         });
+        let (eventsub, notifications) = chatterino_eventsub::EventSub::start(
+            &liveupdates_url(chatterino_eventsub::URL),
+            helix.clone(),
+        );
+        forward(
+            &runtime,
+            notifications,
+            tx.clone(),
+            ctx.clone(),
+            Update::EventSub,
+        );
         let now = Instant::now();
         Self {
             runtime,
@@ -141,11 +160,40 @@ impl TwitchServices {
             seventv,
             seventv_channels: HashMap::new(),
             user_id: String::new(),
+            login: String::new(),
+            eventsub,
+            eventsub_subscriptions: std::collections::BTreeSet::new(),
+            moderation: ModerationOptions::default(),
         }
     }
 
-    pub fn set_user_id(&mut self, user_id: &str) {
+    pub fn set_account(&mut self, user_id: &str, login: &str) {
         self.user_id = user_id.to_owned();
+        self.login = login.to_lowercase();
+    }
+
+    /// `TwitchChannel::refreshPubSub`, for every channel: keeps the EventSub
+    /// subscriptions in step with our account and mod status.
+    fn refresh_eventsub(&mut self, state: &ChatState) {
+        let mut wanted = std::collections::BTreeSet::new();
+        for channel in &state.channels {
+            let Some(room_id) = channel.room_state.room_id.as_deref() else {
+                continue;
+            };
+            let is_mod = channel.is_mod || (!self.login.is_empty() && self.login == channel.name);
+            wanted.extend(chatterino_core::eventsub::channel_subscriptions(
+                room_id,
+                &self.user_id,
+                is_mod,
+            ));
+        }
+        for gone in self.eventsub_subscriptions.difference(&wanted) {
+            self.eventsub.unsubscribe(gone.clone());
+        }
+        for new in wanted.difference(&self.eventsub_subscriptions) {
+            self.eventsub.subscribe(new.clone());
+        }
+        self.eventsub_subscriptions = wanted;
     }
 
     /// Call with every client event before it is applied to `state`.
@@ -309,7 +357,9 @@ impl TwitchServices {
     }
 
     /// Runs timers and applies finished work. Call once per frame.
-    pub fn poll(&mut self, state: &mut ChatState) {
+    pub fn poll(&mut self, state: &mut ChatState, moderation: &ModerationOptions) {
+        self.refresh_eventsub(state);
+        self.moderation = *moderation;
         let now = Instant::now();
         // Forget channels that were closed.
         self.live.retain(|_, c| state.channel(&c.channel).is_some());
@@ -401,6 +451,26 @@ impl TwitchServices {
                 }
             }
             Update::Bttv(event) => self.apply_bttv(state, event),
+            // Connection::onChannelModerate and friends: route by broadcaster.
+            Update::EventSub(n) => {
+                let login = n
+                    .event
+                    .get("broadcaster_user_login")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                match state.channel_mut(login) {
+                    Some(channel) => channel.apply_eventsub(
+                        &n.subscription_type,
+                        &n.event,
+                        n.timestamp,
+                        &self.moderation,
+                    ),
+                    None => tracing::debug!(
+                        "{} event for broadcaster we're not interested in: {login}",
+                        n.subscription_type
+                    ),
+                }
+            }
             Update::Seventv(event) => self.apply_seventv(state, event),
         }
     }
